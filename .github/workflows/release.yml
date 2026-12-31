@@ -73,7 +73,7 @@ jobs:
 
       - name: Run workspace test suite
         shell: pwsh
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
 
       - name: Build single-role proxies, launcher, server, relay, chaos pack & ZIPs
         shell: powershell
@@ -205,7 +205,7 @@ jobs:
 
       - name: Run server & relay tests (host x86_64)
         if: ${{ !matrix.use_zig }}
-        run: cargo test -p menyoo-mp-proto -p menyoo-relay -p menyoo-server
+        run: cargo test --locked -p menyoo-mp-proto -p menyoo-relay -p menyoo-server
 
       - name: Build static musl menyoo-server & menyoo-relay (x86_64)
         if: ${{ !matrix.use_zig }}
@@ -213,16 +213,16 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=${{ github.workspace }}=/menyoo"
         run: |
-          cargo build --release --target x86_64-unknown-linux-musl -p menyoo-server --bin menyoo-server
-          cargo build --release --target x86_64-unknown-linux-musl -p menyoo-relay --bin menyoo-relay
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p menyoo-server --bin menyoo-server
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p menyoo-relay --bin menyoo-relay
 
       - name: Build static musl menyoo-server & menyoo-relay (aarch64)
         if: ${{ matrix.use_zig }}
         env:
           RUSTFLAGS: "-C target-feature=+crt-static --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=${{ github.workspace }}=/menyoo"
         run: |
-          cargo zigbuild --release --target aarch64-unknown-linux-musl -p menyoo-server --bin menyoo-server
-          cargo zigbuild --release --target aarch64-unknown-linux-musl -p menyoo-relay --bin menyoo-relay
+          cargo zigbuild --locked --release --target aarch64-unknown-linux-musl -p menyoo-server --bin menyoo-server
+          cargo zigbuild --locked --release --target aarch64-unknown-linux-musl -p menyoo-relay --bin menyoo-relay
 
       - name: Package static musl tarballs
         run: |

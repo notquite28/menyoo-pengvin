@@ -1,11 +1,14 @@
 use pengvin_kit::pengvin_mod::hooks::{Memory, Natives};
 use pengvin_kit::prelude::{Character, Host, Player};
 use serde::{Deserialize, Serialize};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 // Scarlett 1.0.2.1, from Menyoo's installed rvas.json. The integer-only calls
 // below use the guarded host Win64 bridge; script natives use two-cell ped refs.
@@ -90,6 +93,8 @@ const LOADOUT_LIMIT: usize = 48;
 const UNAVAILABLE: &str = "Weapon and inventory operations require Scarlett 1.0.2.1 in gameplay";
 const FAULT: &str = "The game's weapon or inventory call failed";
 const CATALOG_UNAVAILABLE: &str = "The game's inventory catalog is not ready";
+const SLOTS_UNAVAILABLE: &str = "Cannot read all of the player's weapon slots";
+const STORAGE_INCOMPLETE: &str = "Could not check all of the character's weapon storage";
 const DRAW_FIRST: &str = "Draw a weapon first";
 type Op<T> = Result<T, &'static str>;
 
@@ -116,6 +121,25 @@ struct SlotList {
     count: u32,
     data: *mut u8,
     inline: [u8; 4 * 0x38],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InfoTable {
+    relative: usize,
+    offsets: usize,
+    count: usize,
+}
+
+impl InfoTable {
+    fn entries(self, e: Engine) -> impl Iterator<Item = Option<u32>> {
+        (0..self.count).map(move |i| e.word(self.offsets + i * 4))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogTable {
+    rows: usize,
+    count: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -157,10 +181,11 @@ impl Engine {
     fn short(self, addr: usize) -> Option<u16> {
         self.read(addr).map(u16::from_le_bytes)
     }
+    fn address(self, addr: usize) -> Option<usize> {
+        self.read(addr).map(usize::from_le_bytes)
+    }
     fn ptr(self, addr: usize) -> Option<usize> {
-        self.read(addr)
-            .map(usize::from_le_bytes)
-            .filter(|&p| valid_ptr(p))
+        self.address(addr).filter(|&p| valid_ptr(p))
     }
 
     fn call(self, rva: usize, args: &[u64]) -> Op<u64> {
@@ -200,7 +225,7 @@ impl Engine {
         None
     }
 
-    fn info_table(self, rva: usize, max: usize) -> Op<impl Iterator<Item = usize>> {
+    fn info_source(self, rva: usize, max: usize) -> Op<InfoTable> {
         let relative = self.ptr(self.base + INFO_BASE).ok_or(CATALOG_UNAVAILABLE)?;
         let table = self.ptr(self.base + rva).ok_or(CATALOG_UNAVAILABLE)?;
         let offsets = self.ptr(table + 0x18).ok_or(CATALOG_UNAVAILABLE)?;
@@ -208,10 +233,20 @@ impl Engine {
         if count > max {
             return Err(CATALOG_UNAVAILABLE);
         }
-        Ok((0..count).filter_map(move |i| {
-            let off = self.word(offsets + i * 4)? as usize;
-            (off != 0).then(|| relative + off)
-        }))
+        Ok(InfoTable {
+            relative,
+            offsets,
+            count,
+        })
+    }
+
+    fn info_table(self, rva: usize, max: usize) -> Op<impl Iterator<Item = usize>> {
+        let table = self.info_source(rva, max)?;
+        Ok(table
+            .entries(self)
+            .flatten()
+            .filter(move |&off| off != 0)
+            .map(move |off| table.relative + off as usize))
     }
 
     fn lookup(self, db: usize, function: usize, hash: u32) -> Op<Option<usize>> {
@@ -225,15 +260,20 @@ impl Engine {
         Ok(tx != 0 && tx != invalid)
     }
 
-    fn catalog_lookup(self) -> Op<HashMap<u32, (usize, bool)>> {
+    fn catalog_source(self) -> Op<CatalogTable> {
         let db = self
             .ptr(self.base + CATALOG_DB)
             .ok_or(CATALOG_UNAVAILABLE)?;
-        let arr = self.ptr(db + 0x58).ok_or(CATALOG_UNAVAILABLE)?;
-        let count = self.short(db + 0x60).ok_or(CATALOG_UNAVAILABLE)? as usize;
-        let mut entries = HashMap::with_capacity(count);
-        for i in 0..count {
-            let p = arr + i * 0x68;
+        Ok(CatalogTable {
+            rows: self.ptr(db + 0x58).ok_or(CATALOG_UNAVAILABLE)?,
+            count: self.short(db + 0x60).ok_or(CATALOG_UNAVAILABLE)? as usize,
+        })
+    }
+
+    fn catalog_lookup(self, table: CatalogTable) -> Op<HashMap<u32, (usize, bool)>> {
+        let mut entries = HashMap::with_capacity(table.count);
+        for i in 0..table.count {
+            let p = table.rows + i * 0x68;
             let row: [u8; 0x19] = self.read(p).ok_or(CATALOG_UNAVAILABLE)?;
             let key = u32::from_le_bytes(row[0..4].try_into().unwrap());
             let item = u32::from_le_bytes(row[0x10..0x14].try_into().unwrap());
@@ -260,6 +300,13 @@ struct Arsenal {
     player: Player,
     ped: usize,
     id: u32,
+    manager: OnceCell<Op<usize>>,
+}
+
+#[derive(Default)]
+struct Carried {
+    weapons: Vec<(usize, u32)>,
+    complete: bool,
 }
 
 impl Arsenal {
@@ -267,7 +314,13 @@ impl Arsenal {
         let e = Engine::open(host)?;
         let ped = crate::stock_stats::exact_player_ped(host, player)?;
         let id = e.word(ped + 0x9C).ok_or("Player entity ID unavailable")?;
-        Ok(Self { e, player, ped, id })
+        Ok(Self {
+            e,
+            player,
+            ped,
+            id,
+            manager: OnceCell::new(),
+        })
     }
 
     fn require_metaped(&self) -> Op<()> {
@@ -287,10 +340,12 @@ impl Arsenal {
     }
 
     fn manager(&self) -> Op<usize> {
-        let p = self.e.call(PED_WEAPON_MGR, &[self.id.into()])? as usize;
-        valid_ptr(p)
-            .then_some(p)
-            .ok_or("Player weapon wheel is not ready")
+        *self.manager.get_or_init(|| {
+            let p = self.e.call(PED_WEAPON_MGR, &[self.id.into()])? as usize;
+            valid_ptr(p)
+                .then_some(p)
+                .ok_or("Player weapon wheel is not ready")
+        })
     }
 
     fn current(&self, manager: usize) -> Op<usize> {
@@ -299,9 +354,13 @@ impl Arsenal {
             .call(CURRENT_WEAPON, &[(manager + 0x1410) as u64, 0])? as usize)
     }
 
+    fn read_weapon_hash(&self, weapon: usize) -> Option<u32> {
+        let item_info = self.e.ptr(weapon + 0x28)?;
+        self.e.word(item_info + 0x20)
+    }
+
     fn weapon_hash(&self, weapon: usize) -> Option<u32> {
-        let item_info = self.e.ptr(weapon.checked_add(0x28)?)?;
-        self.e.word(item_info + 0x20).filter(|&h| real_hash(h))
+        self.read_weapon_hash(weapon).filter(|&h| real_hash(h))
     }
 
     fn active(&self) -> Op<usize> {
@@ -311,34 +370,40 @@ impl Arsenal {
             .ok_or(DRAW_FIRST)
     }
 
-    fn carried(&self) -> Op<Vec<usize>> {
+    fn carried(&self) -> Op<Carried> {
+        const MAX_SLOTS: usize = 32;
         let mgr = self.manager()?;
-        let current = self.current(mgr)?;
-        let mut weapons = Vec::with_capacity(8);
-        if valid_ptr(current) && self.weapon_hash(current).is_some() {
-            weapons.push(current);
-        }
-        let count = self
-            .e
-            .short(mgr + 0x1490)
-            .ok_or("Cannot read the player's weapon slots")? as usize;
-        if count == 0 {
-            return Ok(weapons);
-        }
-        let slots = self
-            .e
-            .ptr(mgr + 0x1488)
-            .ok_or("Cannot read the player's weapon slots")?;
-        for i in 0..count.min(32) {
-            let Some(slot) = self.e.ptr(slots + i * 8) else {
-                continue;
-            };
-            let p = self.e.call(SLOT_WEAPON, &[slot as u64])? as usize;
-            if valid_ptr(p) && self.weapon_hash(p).is_some() && !weapons.contains(&p) {
-                weapons.push(p);
+        let count = self.e.short(mgr + 0x1490).ok_or(SLOTS_UNAVAILABLE)? as usize;
+        let mut carried = Carried {
+            weapons: Vec::with_capacity(8),
+            complete: count <= MAX_SLOTS,
+        };
+        let mut record = |p| {
+            if p == 0 || carried.weapons.iter().any(|&(ptr, _)| ptr == p) {
+                return;
             }
+            match valid_ptr(p).then(|| self.read_weapon_hash(p)).flatten() {
+                Some(hash) if real_hash(hash) => carried.weapons.push((p, hash)),
+                Some(_) => (),
+                None => carried.complete = false,
+            }
+        };
+        record(self.current(mgr)?);
+        if count != 0 {
+            let slots = self.e.ptr(mgr + 0x1488).ok_or(SLOTS_UNAVAILABLE)?;
+            let mut readable = true;
+            for i in 0..count.min(MAX_SLOTS) {
+                match self.e.address(slots + i * 8) {
+                    Some(0) => (),
+                    Some(slot) if valid_ptr(slot) => {
+                        record(self.e.call(SLOT_WEAPON, &[slot as u64])? as usize);
+                    }
+                    _ => readable = false,
+                }
+            }
+            carried.complete &= readable;
         }
-        Ok(weapons)
+        Ok(carried)
     }
 
     fn has(&self, hash: u32) -> Op<bool> {
@@ -410,7 +475,7 @@ impl Arsenal {
 
     fn fill_clips(&self) -> Op<usize> {
         let mut filled = 0;
-        for p in self.carried()? {
+        for (p, _) in self.carried()?.weapons {
             if let Some(max) = self.e.word(p + 0x11A0).filter(|&n| (1..=999).contains(&n)) {
                 self.e.call(SET_CLIP, &[p as u64, max.into(), u64::MAX])?;
                 filled += 1;
@@ -749,15 +814,54 @@ fn category(group: u32, kind: u32, firearm: bool, name: &str) -> &'static str {
     }
 }
 
-fn weapon_names(host: Host) -> HashMap<String, String> {
+type WeaponNames = HashMap<String, String>;
+
+#[derive(Default)]
+struct TitleCache {
+    base: usize,
+    names: Option<CachedNames>,
+    catalog: Option<Rc<CatalogSnapshot>>,
+}
+
+struct CachedNames {
+    names: Option<Rc<WeaponNames>>,
+    retry_at: Instant,
+}
+
+thread_local! {
+    static TITLE_CACHE: RefCell<TitleCache> = RefCell::default();
+}
+
+fn title_cache<T>(base: usize, access: impl FnOnce(&mut TitleCache) -> T) -> T {
+    TITLE_CACHE.with_borrow_mut(|cache| {
+        if cache.base != base {
+            *cache = TitleCache {
+                base,
+                ..TitleCache::default()
+            };
+        }
+        access(cache)
+    })
+}
+
+fn weapon_names(e: Engine) -> Option<Rc<WeaponNames>> {
+    if let Some(names) = title_cache(e.base, |cache| {
+        cache
+            .names
+            .as_ref()
+            .filter(|entry| entry.names.is_some() || Instant::now() < entry.retry_at)
+            .map(|entry| entry.names.clone())
+    }) {
+        return names;
+    }
     #[derive(Deserialize)]
     struct Names {
-        weapons: HashMap<String, String>,
+        weapons: WeaponNames,
     }
-    let data = Path::new(host.data_dir());
-    let title = Path::new(host.title_dir());
-    let mods = Path::new(host.mod_dir());
-    [
+    let data = Path::new(e.host.data_dir());
+    let title = Path::new(e.host.title_dir());
+    let mods = Path::new(e.host.mod_dir());
+    let names = [
         data.join("names.json"),
         mods.join("menyooStuff/names.json"),
         title.join("mods/menyooStuff/names.json"),
@@ -765,8 +869,14 @@ fn weapon_names(host: Host) -> HashMap<String, String> {
     .into_iter()
     .filter_map(|path| fs::read_to_string(path).ok())
     .find_map(|text| serde_json::from_str::<Names>(text.trim_start_matches('\u{feff}')).ok())
-    .map(|value| value.weapons)
-    .unwrap_or_default()
+    .map(|value| Rc::new(value.weapons));
+    title_cache(e.base, |cache| {
+        cache.names = Some(CachedNames {
+            names: names.clone(),
+            retry_at: Instant::now() + Duration::from_secs(1),
+        });
+    });
+    names
 }
 
 #[derive(Clone, Copy)]
@@ -808,22 +918,13 @@ fn calibrate_text_offsets(
     if sample_n == 0 {
         return Vec::new();
     }
-    let mut per_object = Vec::with_capacity(sample_n);
+    let mut hits = HashMap::<usize, (usize, HashSet<String>)>::new();
     for &p in &samples[..sample_n] {
-        let mut fields = Vec::new();
         for off in (0..byte_len).step_by(4) {
             if let Some(hash) = e.word(p + off)
                 && plausible_text_hash(hash)
+                && let Some(name) = cached_text(e, hash, cache)
             {
-                fields.push((off, hash));
-            }
-        }
-        per_object.push(fields);
-    }
-    let mut hits = HashMap::<usize, (usize, HashSet<String>)>::new();
-    for fields in &per_object {
-        for &(off, hash) in fields {
-            if let Some(name) = cached_text(e, hash, cache) {
                 let entry = hits.entry(off).or_default();
                 entry.0 += 1;
                 entry.1.insert(name);
@@ -898,13 +999,12 @@ fn inline_weapon_name(e: Engine, ptr: usize) -> Option<String> {
 fn resolve_catalog_name(
     e: Engine,
     row: &RawCatalogRow,
-    names: &HashMap<String, String>,
+    names: Option<&WeaponNames>,
     catalog_offsets: &[usize],
     item_offsets: &[usize],
     info_offsets: &[usize],
     cache: &mut HashMap<u32, Option<String>>,
-) -> String {
-    let mut live_name = None;
+) -> (String, Option<u32>) {
     for (ptr, offsets) in [
         (row.cat, catalog_offsets),
         (Some(row.item), item_offsets),
@@ -915,57 +1015,101 @@ fn resolve_catalog_name(
             if let Some(hash) = e.word(ptr + off)
                 && let Some(name) = cached_text(e, hash, cache)
             {
-                live_name = Some(name);
-                break;
+                return (name, Some(hash));
             }
         }
-        if live_name.is_some() {
-            break;
-        }
-    }
-    if let Some(name) = live_name {
-        return name;
     }
     if let Some(name) = cached_text(e, row.hash, cache) {
-        return name;
+        return (name, Some(row.hash));
     }
     let key = format!("0x{:08x}", row.hash);
-    if let Some(name) = names.get(&key) {
-        return name.clone();
+    if let Some(name) = names.and_then(|names| names.get(&key)) {
+        return (name.clone(), None);
     }
     if let Some(name) = inline_weapon_name(e, row.item).or_else(|| inline_weapon_name(e, row.info))
     {
-        return name;
+        return (name, None);
     }
-    format!("{} [{key}]", if row.firearm { "Firearm" } else { "Weapon" })
+    (
+        format!("{} [{key}]", if row.firearm { "Firearm" } else { "Weapon" }),
+        None,
+    )
 }
 
-fn catalog_rows(e: Engine) -> Op<Vec<Weapon>> {
-    let store = e.catalog_lookup()?;
-    let names = weapon_names(e.host);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CatalogSources {
+    store: CatalogTable,
+    weapons: InfoTable,
+    items: InfoTable,
+}
+
+struct CatalogSnapshot {
+    sources: CatalogSources,
+    rows: Vec<Weapon>,
+    complete: bool,
+    text_probe: Option<(u32, String)>,
+    refresh_at: Instant,
+}
+
+fn catalog_rows(e: Engine) -> Op<Rc<CatalogSnapshot>> {
+    let sources = CatalogSources {
+        store: e.catalog_source()?,
+        weapons: e.info_source(WEAPON_INFO, 32_768)?,
+        items: e.info_source(ITEM_INFO, 32_768)?,
+    };
+    // The addresses are only a generation check. The cached rows own all
+    // their data, and the player, manager and inventories are resolved live.
+    if let Some(cached) = title_cache(e.base, |cache| cache.catalog.clone())
+        && cached.sources == sources
+        && Instant::now() < cached.refresh_at
+        && cached
+            .text_probe
+            .as_ref()
+            .is_none_or(|(hash, text)| e.text(*hash).as_ref() == Some(text))
+    {
+        return Ok(cached);
+    }
+
+    let store = e.catalog_lookup(sources.store)?;
+    let names = weapon_names(e);
+    let mut complete =
+        sources.store.count != 0 && sources.weapons.count != 0 && sources.items.count != 0;
     let mut seen = HashSet::new();
     let mut raw = Vec::new();
-    for (rva, primary) in [(WEAPON_INFO, true), (ITEM_INFO, false)] {
-        for item in e.info_table(rva, 32_768)? {
-            let Some(hash) = e
-                .word(item + 0x20)
-                .filter(|&h| real_hash(h) && !seen.contains(&h))
-            else {
+    for (table, primary) in [(sources.weapons, true), (sources.items, false)] {
+        for off in table.entries(e) {
+            let off = off.ok_or(CATALOG_UNAVAILABLE)?;
+            if off == 0 {
                 continue;
-            };
-            let Some(info) = e.ptr(item + 0x28) else {
+            }
+            let item = table.relative + off as usize;
+            let hash = e.word(item + 0x20).ok_or(CATALOG_UNAVAILABLE)?;
+            if !real_hash(hash) || seen.contains(&hash) {
                 continue;
-            };
-            let Some(data) = e.ptr(info + 0x10) else {
-                continue;
-            };
-            let group = e.word(data + 0x2C).unwrap_or(0);
-            let kind = e.word(data + 0x30).unwrap_or(u32::MAX);
+            }
             let cat = store.get(&hash).copied();
             if !primary && cat.is_none() {
                 continue;
             }
-            let ammo_count = e.short(info + 0x118).unwrap_or(0);
+            let Some(info) = e.address(item + 0x28) else {
+                complete = false;
+                continue;
+            };
+            if !valid_ptr(info) {
+                continue;
+            }
+            let Some(data) = e.address(info + 0x10) else {
+                complete = false;
+                continue;
+            };
+            if !valid_ptr(data) {
+                continue;
+            }
+            let group = e.word(data + 0x2C);
+            let kind = e.word(data + 0x30);
+            let ammo_count = e.short(info + 0x118);
+            complete &= !primary || (group.is_some() && kind.is_some() && ammo_count.is_some());
+            let ammo_count = ammo_count.unwrap_or(0);
             let mode = (1..=32)
                 .contains(&ammo_count)
                 .then(|| e.ptr(info + 0x110).and_then(|modes| e.ptr(modes)))
@@ -984,10 +1128,13 @@ fn catalog_rows(e: Engine) -> Op<Vec<Weapon>> {
             {
                 continue;
             }
-            let key = format!("0x{hash:08x}");
-            let known_name = names.get(&key);
-            let ordinary_melee = matches!(e.word(data + 0x28), Some(1..=64));
-            if !firearm && cat.is_none() && known_name.is_none() && !ordinary_melee {
+            if !firearm
+                && cat.is_none()
+                && !matches!(e.word(data + 0x28), Some(1..=64))
+                && !names
+                    .as_ref()
+                    .is_some_and(|names| names.contains_key(&format!("0x{hash:08x}")))
+            {
                 continue;
             }
             seen.insert(hash);
@@ -996,31 +1143,40 @@ fn catalog_rows(e: Engine) -> Op<Vec<Weapon>> {
                 item,
                 info,
                 cat: cat.map(|(ptr, _)| ptr),
-                group,
-                kind,
+                group: group.unwrap_or(0),
+                kind: kind.unwrap_or(u32::MAX),
                 firearm,
                 direct: cat.is_some_and(|(_, direct)| direct),
             });
         }
     }
     let mut text_cache = HashMap::new();
-    let catalog_samples: Vec<usize> = raw.iter().filter_map(|row| row.cat).collect();
-    let item_samples: Vec<usize> = raw.iter().map(|row| row.item).collect();
-    let info_samples: Vec<usize> = raw.iter().map(|row| row.info).collect();
+    let catalog_samples: Vec<usize> = raw.iter().filter_map(|row| row.cat).take(16).collect();
+    let item_samples: Vec<usize> = raw.iter().map(|row| row.item).take(16).collect();
+    let info_samples: Vec<usize> = raw.iter().map(|row| row.info).take(16).collect();
     let catalog_offsets = calibrate_text_offsets(e, &catalog_samples, 0x68, &mut text_cache);
     let item_offsets = calibrate_text_offsets(e, &item_samples, 0xA0, &mut text_cache);
     let info_offsets = calibrate_text_offsets(e, &info_samples, 0xA0, &mut text_cache);
-    let mut weapons = Vec::new();
+    let mut weapons = Vec::with_capacity(raw.len());
+    let mut text_probe = None;
+    let mut has_fallback_name = false;
     for row in raw {
-        let name = resolve_catalog_name(
+        let (name, text_hash) = resolve_catalog_name(
             e,
             &row,
-            &names,
+            names.as_deref(),
             &catalog_offsets,
             &item_offsets,
             &info_offsets,
             &mut text_cache,
         );
+        if let Some(hash) = text_hash {
+            if text_probe.is_none() {
+                text_probe = Some((hash, name.clone()));
+            }
+        } else {
+            has_fallback_name = true;
+        }
         let category = category(row.group, row.kind, row.firearm, &name);
         if category == "Vehicle & Special" {
             continue;
@@ -1039,58 +1195,73 @@ fn catalog_rows(e: Engine) -> Op<Vec<Weapon>> {
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.hash.cmp(&b.hash))
     });
-    Ok(weapons)
+    complete &= !weapons.is_empty();
+    // Refresh fallback labels even if the sampled string stays unchanged.
+    // During startup the text database may not resolve any strings yet.
+    let retry = match (text_probe.is_some(), has_fallback_name) {
+        (false, _) => 1,
+        (true, true) => 10,
+        (true, false) => 60,
+    };
+    let snapshot = Rc::new(CatalogSnapshot {
+        sources,
+        rows: weapons,
+        complete,
+        text_probe,
+        refresh_at: Instant::now() + Duration::from_secs(retry),
+    });
+    if complete {
+        title_cache(e.base, |cache| cache.catalog = Some(Rc::clone(&snapshot)));
+    }
+    Ok(snapshot)
 }
 
 pub(crate) fn catalog(host: Host) -> Op<Vec<Weapon>> {
-    catalog_rows(Engine::open(host)?)
+    Ok(catalog_rows(Engine::open(host)?)?.rows.clone())
 }
 
-fn owned_rows(arsenal: &Arsenal, rows: Vec<Weapon>) -> Op<Vec<Weapon>> {
-    owned_rows_with_storage(arsenal, rows, &[])
+fn owned_rows(arsenal: &Arsenal, rows: &[Weapon]) -> Op<Vec<Weapon>> {
+    let carried = arsenal.carried().unwrap_or_default();
+    owned_rows_with_storage(arsenal, rows, &[], &carried.weapons)
 }
 
 fn owned_rows_with_storage(
     arsenal: &Arsenal,
-    mut rows: Vec<Weapon>,
+    rows: &[Weapon],
     stored: &[u32],
+    carried: &[(usize, u32)],
 ) -> Op<Vec<Weapon>> {
+    let extra_hashes = || {
+        stored
+            .iter()
+            .copied()
+            .chain(carried.iter().map(|&(_, hash)| hash))
+    };
+    let mut extras: HashSet<_> = extra_hashes().collect();
     let mut owned = Vec::new();
-    let mut remaining = HashMap::new();
-    for row in rows.drain(..) {
-        if stored.contains(&row.hash) || arsenal.has(row.hash)? {
-            owned.push(row);
-        } else {
-            remaining.insert(row.hash, row);
+    for row in rows {
+        if extras.remove(&row.hash) || arsenal.has(row.hash)? {
+            owned.push(row.clone());
         }
     }
-    let names = weapon_names(arsenal.e.host);
-    let carried = arsenal.carried().unwrap_or_default();
-    let mut carried_by_hash = HashMap::new();
-    let mut extra_hashes: Vec<u32> = stored.to_vec();
-    for p in carried {
-        if let Some(hash) = arsenal.weapon_hash(p) {
-            carried_by_hash.entry(hash).or_insert(p);
-            if !extra_hashes.contains(&hash) {
-                extra_hashes.push(hash);
-            }
-        }
-    }
-    // Keep weapons found in the story character's inventory/locker even when the
-    // live catalog or weapon manager does not expose them yet.
-    for hash in extra_hashes {
-        if owned.iter().any(|w| w.hash == hash) {
+    let names = OnceCell::new();
+    // Keep known weapons even if their metadata is missing from the catalog.
+    for hash in extra_hashes() {
+        if !extras.remove(&hash) {
             continue;
         }
-        if let Some(row) = remaining.remove(&hash) {
-            owned.push(row);
-            continue;
-        }
-        let carried_ptr = carried_by_hash.get(&hash).copied();
+        let carried_ptr = carried
+            .iter()
+            .find_map(|&(p, key)| (key == hash).then_some(p));
         let name = arsenal
             .e
             .text(hash)
-            .or_else(|| names.get(&format!("0x{hash:08x}")).cloned())
+            .or_else(|| {
+                names
+                    .get_or_init(|| weapon_names(arsenal.e))
+                    .as_ref()
+                    .and_then(|names| names.get(&format!("0x{hash:08x}")).cloned())
+            })
             .or_else(|| {
                 carried_ptr.and_then(|p| {
                     arsenal
@@ -1126,238 +1297,329 @@ fn owned_rows_with_storage(
     Ok(owned)
 }
 
-impl Arsenal {
-    fn push_inventory(&self, invs: &mut Vec<usize>, candidate: Option<usize>) {
-        let Some(inv) = candidate else { return };
-        if invs.len() < 512
-            && valid_ptr(inv)
-            && !invs.contains(&inv)
-            && self.e.ptr(inv + 0x10).is_some_and(valid_ptr)
-        {
-            invs.push(inv);
+struct StorageBudget {
+    calls: usize,
+    groups: usize,
+    complete: bool,
+}
+
+impl StorageBudget {
+    fn new() -> Self {
+        // Shared across the character tree, ped pool and all inventory tables.
+        Self {
+            calls: 4096,
+            groups: 4096,
+            complete: true,
         }
     }
 
-    fn lookup_inventory(&self, manager: usize, id: u32) -> Option<usize> {
-        let ptr = self
-            .e
-            .call(LOOKUP_INV_BY_ID, &[manager as u64, u64::from(id)])
-            .ok()? as usize;
-        valid_ptr(ptr).then_some(ptr)
+    fn spend_calls(&mut self, calls: usize) -> bool {
+        let Some(left) = self.calls.checked_sub(calls) else {
+            self.complete = false;
+            return false;
+        };
+        self.calls = left;
+        true
     }
 
-    fn probe_inventory_id(
-        &self,
-        manager: usize,
-        start: u32,
-        invs: &mut Vec<usize>,
-        visited: &mut Vec<u32>,
-    ) {
-        let mut current = start;
-        for _ in 0..6 {
-            if current == 0 || current == u32::MAX || visited.contains(&current) {
-                break;
-            }
-            visited.push(current);
-            self.push_inventory(invs, self.lookup_inventory(manager, current));
-            if (current & 0xFFFF_FF00) == 0xC000_0000 {
-                self.push_inventory(invs, self.lookup_inventory(manager, current | 0x100));
-            }
-            let Some(next) = self
-                .e
-                .call(GET_LINKED_INV, &[u64::from(current)])
-                .ok()
-                .map(|value| value as u32)
-                .filter(|&value| value != 0 && value != u32::MAX && value != current)
-            else {
-                break;
+    fn call(&mut self, e: Engine, rva: usize, args: &[u64]) -> Option<u64> {
+        if !self.spend_calls(1) {
+            return None;
+        }
+        let result = e.call(rva, args).ok();
+        self.complete &= result.is_some();
+        result
+    }
+
+    fn group(&mut self) -> bool {
+        let Some(left) = self.groups.checked_sub(1) else {
+            self.complete = false;
+            return false;
+        };
+        self.groups = left;
+        true
+    }
+}
+
+struct StorageScan {
+    budget: StorageBudget,
+    inventories: HashSet<usize>,
+    weapons: WeaponScan,
+}
+
+#[derive(Default)]
+struct WeaponScan {
+    weapon_info: HashMap<u32, bool>,
+    hashes: Vec<u32>,
+}
+
+struct StoredWeapons {
+    hashes: Vec<u32>,
+    complete: bool,
+}
+
+impl WeaponScan {
+    fn record(&mut self, e: Engine, budget: &mut StorageBudget, hash: u32, confirmed: bool) {
+        match self.weapon_info.get(&hash) {
+            Some(true) => return,
+            Some(false) if !confirmed => return,
+            _ => (),
+        }
+        let is_weapon = if confirmed {
+            true
+        } else {
+            let Some(ptr) = budget.call(e, GET_WEAPON_INFO, &[u64::from(hash)]) else {
+                return;
             };
-            current = next;
+            valid_ptr(ptr as usize)
+        };
+        if is_weapon {
+            if self.hashes.len() >= 128 {
+                budget.complete = false;
+                return;
+            }
+            self.hashes.push(hash);
         }
+        self.weapon_info.insert(hash, is_weapon);
     }
+}
 
-    fn npc_inventory_ptrs(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        let Some(pool) = self.e.ptr(self.e.base + PED_POOL) else {
-            return out;
-        };
-        let Some(storage) = self.e.ptr(pool + POOL_STORAGE) else {
-            return out;
-        };
-        let Some(elem_size) = self.e.word(pool + POOL_ELEM_SIZE).map(|v| v as usize) else {
-            return out;
-        };
-        let Some(max_count) = self.e.word(pool + POOL_MAX_COUNT).map(|v| v as usize) else {
-            return out;
-        };
-        let flags = self.e.ptr(pool + POOL_FLAGS);
-        if storage <= 0x10000
-            || !(64..=32_768).contains(&elem_size)
-            || max_count == 0
-            || max_count > 32_768
-        {
-            return out;
+impl StorageScan {
+    fn inventory(&mut self, e: Engine, inv: usize) {
+        if self.inventories.contains(&inv) {
+            return;
         }
-        let valid_mask = self.e.word(pool + 0x30).unwrap_or(0);
-        for index in 0..max_count {
-            let active = flags
-                .and_then(|flags| self.e.word(flags + index * 4))
-                .is_some_and(|value| {
-                    if valid_mask != 0 {
-                        value & valid_mask == valid_mask
-                    } else {
-                        value != 0
-                    }
-                });
-            if !active {
-                continue;
-            }
-            let ped = storage + index * elem_size;
-            if ped == self.ped {
-                continue;
-            }
-            let Some(id) = self.e.word(ped + 0x9C).filter(|&id| id != 0) else {
-                continue;
-            };
-            for getter in [PED_INVENTORY, PED_INVENTORY_ALT] {
-                if let Ok(ptr) = self.e.call(getter, &[u64::from(id)]) {
-                    let ptr = ptr as usize;
-                    if valid_ptr(ptr) && !out.contains(&ptr) {
-                        out.push(ptr);
-                    }
-                }
-            }
+        if self.inventories.len() >= 512 {
+            self.budget.complete = false;
+            return;
         }
-        out
-    }
-
-    fn manager_inventories(&self) -> Vec<usize> {
-        let mut invs = Vec::new();
-        let Some(manager) = self.e.ptr(self.e.base + INV_MANAGER) else {
-            return invs;
-        };
-        let npc = self.npc_inventory_ptrs();
-        let mut visited = Vec::new();
-        if let (Some(groups), Some(table)) =
-            (self.e.word(manager + 0x77C8), self.e.ptr(manager + 0x77D0))
-            && (1..=4096).contains(&groups)
-            && table > 0x10000
-        {
-            for group in 0..groups as usize {
-                let base = table + group * 0x110;
-                let Some(ctrl) = self.e.read::<16>(base) else {
-                    break;
-                };
-                for (slot, &control) in ctrl.iter().enumerate() {
-                    if control & 0x80 != 0 {
-                        continue;
-                    }
-                    let entry = base + 0x10 + slot * 0x10;
-                    let id = self.e.word(entry).unwrap_or(0);
-                    let candidate = self.e.ptr(entry + 8).filter(|p| !npc.contains(p));
-                    self.push_inventory(&mut invs, candidate);
-                    if id != 0 {
-                        self.probe_inventory_id(manager, id, &mut invs, &mut visited);
-                    }
-                }
-            }
-        }
-        for id in (0xC000_0001u32..=0xC000_000F).chain(0xC000_0106..=0xC000_0108) {
-            self.probe_inventory_id(manager, id, &mut invs, &mut visited);
-        }
-        invs
-    }
-
-    fn read_weapon_hashes(&self, inv: usize) -> Vec<u32> {
-        let mut out = Vec::new();
-        let Some(inner) = self.e.ptr(inv + 0x10) else {
-            return out;
-        };
-        let (Some(groups), Some(table)) = (self.e.word(inner + 0x60), self.e.ptr(inner + 0x68))
+        self.inventories.insert(inv);
+        let Some((inner, groups)) = e
+            .ptr(inv + 0x10)
+            .and_then(|inner| e.word(inner + 0x60).map(|n| (inner, n)))
         else {
-            return out;
+            self.budget.complete = false;
+            return;
         };
-        if groups == 0 || groups > 4096 || table <= 0x10000 {
-            return out;
+        if groups == 0 {
+            return;
         }
+        let Some(table) = e.ptr(inner + 0x68).filter(|_| groups <= 4096) else {
+            self.budget.complete = false;
+            return;
+        };
         for group in 0..groups as usize {
+            if !self.budget.group() {
+                return;
+            }
             let base = table + group * 0x190;
-            let Some(ctrl) = self.e.read::<16>(base) else {
-                break;
+            let Some(ctrl) = e.read::<16>(base) else {
+                self.budget.complete = false;
+                return;
             };
             for (slot, &control) in ctrl.iter().enumerate() {
                 if control & 0x80 != 0 {
                     continue;
                 }
                 let entry = base + 0x10 + slot * 0x18;
-                let Some(item_ptr) = self.e.ptr(entry + 0x10) else {
+                let Some((item, hash)) = e.ptr(entry + 0x10).and_then(|item| {
+                    let hash = e.ptr(item + 0x38).and_then(|meta| e.word(meta + 0x20))?;
+                    Some((item, hash))
+                }) else {
+                    self.budget.complete = false;
                     continue;
                 };
-                let item_hash = self
-                    .e
-                    .ptr(item_ptr + 0x38)
-                    .and_then(|meta| self.e.word(meta + 0x20))
-                    .unwrap_or(0);
-                if !real_hash(item_hash) {
-                    continue;
-                }
-                let mut is_weapon = false;
-                if let Some(wep_info) = self
-                    .e
-                    .ptr(item_ptr + 0x78)
-                    .and_then(|meta| self.e.ptr(meta + 0x28))
-                    .and_then(|data| self.e.ptr(data + 0x10))
-                    && let Some(group) = self.e.word(wep_info + 0x2C)
-                    && group != 0
-                    && group != UNARMED_GROUP
-                {
-                    is_weapon = true;
-                }
-                if !is_weapon
-                    && self
-                        .e
-                        .call(GET_WEAPON_INFO, &[u64::from(item_hash)])
-                        .ok()
-                        .is_some_and(|ptr| valid_ptr(ptr as usize))
-                {
-                    is_weapon = true;
-                }
-                if is_weapon && !out.contains(&item_hash) && out.len() < 96 {
-                    out.push(item_hash);
+                if real_hash(hash) {
+                    let confirmed = e
+                        .ptr(item + 0x78)
+                        .and_then(|meta| e.ptr(meta + 0x28))
+                        .and_then(|data| e.ptr(data + 0x10))
+                        .and_then(|info| e.word(info + 0x2C))
+                        .is_some_and(|group| group != 0 && group != UNARMED_GROUP);
+                    self.weapons.record(e, &mut self.budget, hash, confirmed);
                 }
             }
         }
-        out
+    }
+}
+
+struct ManagerScan {
+    ptr: usize,
+    npc_inventories: HashSet<usize>,
+    looked_up: HashSet<u32>,
+    followed: HashSet<u32>,
+}
+
+impl ManagerScan {
+    fn record(&self, e: Engine, scan: &mut StorageScan, inv: usize) {
+        if valid_ptr(inv) && !self.npc_inventories.contains(&inv) {
+            scan.inventory(e, inv);
+        }
     }
 
-    fn stored_weapon_hashes(&self) -> Op<Vec<u32>> {
-        let mut invs: Vec<usize> = Vec::new();
-        self.push_inventory(&mut invs, self.inventory(PED_INVENTORY)?);
-        self.push_inventory(&mut invs, self.inventory(PED_INVENTORY_ALT)?);
-        for inv in self.manager_inventories() {
-            self.push_inventory(&mut invs, Some(inv));
+    fn probe(&mut self, e: Engine, scan: &mut StorageScan, mut id: u32) {
+        while id != 0 && id != u32::MAX {
+            if scan.budget.calls == 0 {
+                scan.budget.complete &= self.followed.contains(&id);
+                return;
+            }
+            if !self.followed.insert(id) {
+                return;
+            }
+            let alternate = ((id & 0xFFFF_FF00) == 0xC000_0000).then_some(id | 0x100);
+            for key in std::iter::once(id).chain(alternate) {
+                if self.looked_up.insert(key) {
+                    let Some(inv) =
+                        scan.budget
+                            .call(e, LOOKUP_INV_BY_ID, &[self.ptr as u64, key.into()])
+                    else {
+                        return;
+                    };
+                    self.record(e, scan, inv as usize);
+                }
+            }
+            let Some(next) = scan.budget.call(e, GET_LINKED_INV, &[id.into()]) else {
+                return;
+            };
+            id = next as u32;
         }
-        let mut hashes = Vec::new();
-        for inv in invs {
-            for hash in self.read_weapon_hashes(inv) {
-                if !hashes.contains(&hash) && hashes.len() < 128 {
-                    hashes.push(hash);
+    }
+}
+
+impl Arsenal {
+    fn npc_inventory_ptrs(&self, budget: &mut StorageBudget) -> Option<HashSet<usize>> {
+        let e = self.e;
+        let pool = e.ptr(e.base + PED_POOL)?;
+        let max_count = e.word(pool + POOL_MAX_COUNT)? as usize;
+        if max_count > 32_768 {
+            return None;
+        }
+        let mut out = HashSet::new();
+        if max_count == 0 {
+            return Some(out);
+        }
+        let storage = e.ptr(pool + POOL_STORAGE)?;
+        let elem_size = e.word(pool + POOL_ELEM_SIZE)? as usize;
+        let flags = e.ptr(pool + POOL_FLAGS)?;
+        if !(64..=32_768).contains(&elem_size) {
+            return None;
+        }
+        let valid_mask = e.word(pool + 0x30)?;
+        let mut seen = HashSet::new();
+        for index in 0..max_count {
+            let value = e.word(flags + index * 4)?;
+            let active = if valid_mask != 0 {
+                value & valid_mask == valid_mask
+            } else {
+                value != 0
+            };
+            let ped = storage + index * elem_size;
+            if !active || ped == self.ped {
+                continue;
+            }
+            let id = e.word(ped + 0x9C)?;
+            if id == 0 || !seen.insert(id) {
+                continue;
+            }
+            for getter in [PED_INVENTORY, PED_INVENTORY_ALT] {
+                let inv = budget.call(e, getter, &[id.into()])? as usize;
+                if valid_ptr(inv) {
+                    out.insert(inv);
                 }
             }
         }
-        for hash in tree_weapon_items(self.e.host.natives(), self.player, self.player.character()) {
-            if !hashes.contains(&hash)
-                && hashes.len() < 128
-                && self
-                    .e
-                    .call(GET_WEAPON_INFO, &[u64::from(hash)])
-                    .ok()
-                    .is_some_and(|ptr| valid_ptr(ptr as usize))
-            {
-                hashes.push(hash);
+        Some(out)
+    }
+
+    fn scan_manager_inventories(&self, scan: &mut StorageScan) {
+        if scan.budget.calls == 0 || scan.budget.groups == 0 {
+            scan.budget.complete = false;
+            return;
+        }
+        let e = self.e;
+        let Some(ptr) = e.ptr(e.base + INV_MANAGER) else {
+            scan.budget.complete = false;
+            return;
+        };
+        // A partial NPC scan cannot establish which global inventories belong
+        // to other peds. Skip them rather than crediting someone else's weapons.
+        let Some(npc_inventories) = self.npc_inventory_ptrs(&mut scan.budget) else {
+            scan.budget.complete = false;
+            return;
+        };
+        let mut manager = ManagerScan {
+            ptr,
+            npc_inventories,
+            looked_up: HashSet::new(),
+            followed: HashSet::new(),
+        };
+        for id in (0xC000_0001u32..=0xC000_000F).chain(0xC000_0106..=0xC000_0108) {
+            manager.probe(e, scan, id);
+        }
+        let Some(groups) = e.word(ptr + 0x77C8).filter(|&n| n <= 4096) else {
+            scan.budget.complete = false;
+            return;
+        };
+        if groups == 0 {
+            return;
+        }
+        let Some(table) = e.ptr(ptr + 0x77D0) else {
+            scan.budget.complete = false;
+            return;
+        };
+        for group in 0..groups as usize {
+            if !scan.budget.group() {
+                return;
+            }
+            let base = table + group * 0x110;
+            let Some(ctrl) = e.read::<16>(base) else {
+                scan.budget.complete = false;
+                return;
+            };
+            for (slot, &control) in ctrl.iter().enumerate() {
+                if control & 0x80 != 0 {
+                    continue;
+                }
+                let entry = base + 0x10 + slot * 0x10;
+                let Some(bytes) = e.read::<16>(entry) else {
+                    scan.budget.complete = false;
+                    continue;
+                };
+                let id = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let inv = usize::from_le_bytes(bytes[8..].try_into().unwrap());
+                manager.record(e, scan, inv);
+                manager.probe(e, scan, id);
             }
         }
-        Ok(hashes)
+    }
+
+    fn stored_weapon_hashes(&self) -> StoredWeapons {
+        let mut scan = StorageScan {
+            budget: StorageBudget::new(),
+            inventories: HashSet::new(),
+            weapons: WeaponScan::default(),
+        };
+        for getter in [PED_INVENTORY, PED_INVENTORY_ALT] {
+            if let Some(inv) = scan.budget.call(self.e, getter, &[self.id.into()]) {
+                let inv = inv as usize;
+                if valid_ptr(inv) {
+                    scan.inventory(self.e, inv);
+                }
+            }
+        }
+        let weapons = &mut scan.weapons;
+        scan_locker(
+            self.natives(),
+            self.player,
+            self.player.character(),
+            &mut scan.budget,
+            |hash, budget| weapons.record(self.e, budget, hash, false),
+        );
+        self.scan_manager_inventories(&mut scan);
+        StoredWeapons {
+            hashes: scan.weapons.hashes,
+            complete: scan.budget.complete,
+        }
     }
 }
 
@@ -1448,27 +1710,45 @@ fn parse_inventory_item(bytes: &[u8; 128]) -> Option<(u32, u32, [u64; 2])> {
     Some((item, kids, guid))
 }
 
-fn collect_inventory_items(
+struct LockerScan {
     natives: Natives,
     inv: u32,
-    guid: [u64; 2],
-    depth: usize,
-    out: &mut Vec<u32>,
-) {
-    if depth == 0 {
-        return;
-    }
-    let Some((_, kids, _)) = inventory_item_record(natives, inv, guid) else {
-        return;
-    };
-    for index in 0..kids.min(4096) {
-        let Some((item, _, child_guid)) = inventory_item_child(natives, inv, guid, index) else {
-            break;
+    visited: HashSet<[u64; 2]>,
+}
+
+impl LockerScan {
+    fn collect(
+        &mut self,
+        guid: [u64; 2],
+        depth: usize,
+        budget: &mut StorageBudget,
+        visit: &mut impl FnMut(u32, &mut StorageBudget),
+    ) {
+        if !self.visited.insert(guid) || !budget.spend_calls(1) {
+            return;
+        }
+        let Some((_, kids, _)) = inventory_item_record(self.natives, self.inv, guid) else {
+            budget.complete = false;
+            return;
         };
-        if item == WEAPON_LOCKER_ITEM || item == CHARACTER_ITEM {
-            collect_inventory_items(natives, inv, child_guid, depth - 1, out);
-        } else if real_hash(item) && !out.contains(&item) {
-            out.push(item);
+        if depth == 0 {
+            budget.complete &= kids == 0;
+            return;
+        }
+        for index in 0..kids {
+            if !budget.spend_calls(1) {
+                return;
+            }
+            let Some((item, _, child)) = inventory_item_child(self.natives, self.inv, guid, index)
+            else {
+                budget.complete = false;
+                break;
+            };
+            if item == WEAPON_LOCKER_ITEM || item == CHARACTER_ITEM {
+                self.collect(child, depth - 1, budget, visit);
+            } else if real_hash(item) {
+                visit(item, budget);
+            }
         }
     }
 }
@@ -1496,20 +1776,34 @@ fn character_node_guid(
     character_node(natives, player, character).map(|(_, node)| node)
 }
 
-fn tree_weapon_items(natives: Natives, player: Player, character: Option<Character>) -> Vec<u32> {
+fn scan_locker(
+    natives: Natives,
+    player: Player,
+    character: Option<Character>,
+    budget: &mut StorageBudget,
+    mut visit: impl FnMut(u32, &mut StorageBudget),
+) {
+    if character.is_none() || !budget.spend_calls(2) {
+        return;
+    }
     let Some((inv, node)) = character_node(natives, player, character) else {
-        return Vec::new();
+        budget.complete = false;
+        return;
     };
-    let mut out = Vec::new();
-    collect_inventory_items(natives, inv, node, 2, &mut out);
-    out
+    LockerScan {
+        natives,
+        inv,
+        visited: HashSet::new(),
+    }
+    .collect(node, 2, budget, &mut visit);
 }
 
 pub(crate) fn owned(host: Host, player: Player) -> Op<Vec<Weapon>> {
     let arsenal = Arsenal::open(host, player)?;
-    let stored = arsenal.stored_weapon_hashes()?;
-    let rows = catalog_rows(arsenal.e)?;
-    owned_rows_with_storage(&arsenal, rows, &stored)
+    let catalog = catalog_rows(arsenal.e)?;
+    let stored = arsenal.stored_weapon_hashes();
+    let carried = arsenal.carried().unwrap_or_default();
+    owned_rows_with_storage(&arsenal, &catalog.rows, &stored.hashes, &carried.weapons)
 }
 
 pub(crate) fn equip(host: Host, player: Player, hash: u32) -> Op<()> {
@@ -1518,11 +1812,15 @@ pub(crate) fn equip(host: Host, player: Player, hash: u32) -> Op<()> {
     if !real_hash(hash) {
         return Err("That is not a weapon");
     }
-    let stored = arsenal.stored_weapon_hashes()?;
-    if !stored.contains(&hash) && !arsenal.has(hash)? {
-        return Err("This character does not own that weapon");
-    }
     if !arsenal.has(hash)? {
+        let stored = arsenal.stored_weapon_hashes();
+        if !stored.hashes.contains(&hash) {
+            return Err(if stored.complete {
+                "This character does not own that weapon"
+            } else {
+                STORAGE_INCOMPLETE
+            });
+        }
         let inv = arsenal.inventory_for_weapons()?;
         if !arsenal.add_weapon(inv, hash)? {
             return Err("The game rejected equipping this stored weapon");
@@ -1539,8 +1837,8 @@ pub(crate) fn grant(host: Host, player: Player, hash: u32) -> Op<()> {
     ensure_idle()?;
     let arsenal = Arsenal::open(host, player)?;
     arsenal.require_metaped()?;
-    let rows = catalog_rows(arsenal.e)?;
-    if !rows.iter().any(|w| w.hash == hash) {
+    let catalog = catalog_rows(arsenal.e)?;
+    if !catalog.rows.iter().any(|w| w.hash == hash) {
         return Err("This is not a playable weapon in the live catalog");
     }
     let inv = arsenal.inventory_for_weapons()?;
@@ -1619,10 +1917,10 @@ pub(crate) fn balanced(host: Host, player: Player) -> Op<usize> {
     ensure_idle()?;
     let arsenal = Arsenal::open(host, player)?;
     arsenal.require_metaped()?;
-    let rows = catalog_rows(arsenal.e)?;
+    let catalog = catalog_rows(arsenal.e)?;
     let inv = arsenal.inventory_for_weapons()?;
     let mut accepted = Vec::with_capacity(12);
-    for hash in balanced_hashes(&rows) {
+    for hash in balanced_hashes(&catalog.rows) {
         if arsenal.has(hash)? || arsenal.add_weapon(inv, hash)? {
             arsenal.add_ammo(inv, hash)?;
             accepted.push(hash);
@@ -1638,7 +1936,7 @@ pub(crate) fn balanced(host: Host, player: Player) -> Op<usize> {
 
 pub(crate) fn refill_all(host: Host, player: Player) -> Op<usize> {
     let a = Arsenal::open(host, player)?;
-    let owned = owned_rows(&a, catalog_rows(a.e)?)?;
+    let owned = owned_rows(&a, &catalog_rows(a.e)?.rows)?;
     if owned.is_empty() {
         return Err("This character is not carrying any weapons");
     }
@@ -1819,7 +2117,7 @@ pub(crate) fn attachments(host: Host) -> Op<Vec<Attachment>> {
             });
         }
     }
-    let catalog = e.catalog_lookup()?;
+    let catalog = e.catalog_lookup(e.catalog_source()?)?;
     for (hash, (entry, _)) in catalog {
         if e.word(entry) != Some(hash) || seen.contains(&hash) {
             continue;
@@ -2068,7 +2366,7 @@ pub(crate) fn list_loadouts(dir: &Path) -> Op<Vec<String>> {
 pub(crate) fn save_loadout(host: Host, player: Player, dir: &Path, name: &str) -> Op<usize> {
     let path = loadout_path(dir, name)?;
     let a = Arsenal::open(host, player)?;
-    let rows = owned_rows(&a, catalog_rows(a.e)?)?;
+    let rows = owned_rows(&a, &catalog_rows(a.e)?.rows)?;
     let current = player.weapon().filter(|&h| real_hash(h));
     let mut weapons = Vec::new();
     for row in rows
@@ -2153,13 +2451,24 @@ pub(crate) fn apply_loadout(host: Host, player: Player, dir: &Path, name: &str) 
     a.require_metaped()?;
     a.inventory_for_weapons()?;
     let catalog = catalog_rows(a.e)?;
-    if desired
-        .iter()
-        .any(|&(hash, _)| !catalog.iter().any(|w| w.hash == hash && loadout_weapon(w)))
-    {
+    if !catalog.complete {
+        return Err(CATALOG_UNAVAILABLE);
+    }
+    if desired.iter().any(|&(hash, _)| {
+        !catalog
+            .rows
+            .iter()
+            .any(|w| w.hash == hash && loadout_weapon(w))
+    }) {
         return Err("Loadout contains a weapon unavailable to this title");
     }
-    let current = owned_rows(&a, catalog)?;
+    // Replace carried weapons only. A locker scan includes storage that must
+    // not be removed, and a truncated wheel scan is not safe to replace.
+    let carried = a.carried()?;
+    if !carried.complete {
+        return Err(SLOTS_UNAVAILABLE);
+    }
+    let current = owned_rows_with_storage(&a, &catalog.rows, &[], &carried.weapons)?;
     let removals: Vec<_> = current
         .iter()
         .filter(|w| loadout_weapon(w) && !desired.iter().any(|&(h, _)| h == w.hash))
@@ -2210,24 +2519,32 @@ struct Pending {
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+fn lock_pending(slot: &Mutex<Option<Pending>>) -> MutexGuard<'_, Option<Pending>> {
+    slot.lock().unwrap_or_else(|poison| {
+        let mut pending = poison.into_inner();
+        *pending = None;
+        slot.clear_poison();
+        pending
+    })
+}
+
 pub(crate) fn pending() -> bool {
-    PENDING.lock().unwrap().is_some()
+    lock_pending(&PENDING).is_some()
 }
 pub(crate) fn cancel() {
-    PENDING.lock().unwrap().take();
+    lock_pending(&PENDING).take();
 }
 
 fn ensure_idle() -> Op<()> {
-    PENDING
-        .lock()
-        .unwrap()
+    lock_pending(&PENDING)
         .is_none()
         .then_some(())
         .ok_or("Wait for the pending weapon action to finish")
 }
 
 fn queue(player: Player, job: Job) {
-    *PENDING.lock().unwrap() = Some(Pending {
+    *lock_pending(&PENDING) = Some(Pending {
         job,
         cells: player.cells(),
         ticks: 24,
@@ -2235,7 +2552,7 @@ fn queue(player: Player, job: Job) {
 }
 
 pub(crate) fn tick(host: Host, player: Player) -> Op<()> {
-    let Some(mut pending) = PENDING.lock().unwrap().take() else {
+    let Some(mut pending) = lock_pending(&PENDING).take() else {
         return Ok(());
     };
     if pending.cells != player.cells() {
@@ -2314,13 +2631,39 @@ pub(crate) fn tick(host: Host, player: Player) -> Op<()> {
     if pending.ticks == 0 {
         return Err("Weapon action did not finish; check the weapon wheel and carry limits");
     }
-    *PENDING.lock().unwrap() = Some(pending);
+    *lock_pending(&PENDING) = Some(pending);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_pending_job_is_discarded_and_future_jobs_survive() {
+        let slot = Mutex::new(Some(Pending {
+            job: Job::Equip(vec![1]),
+            cells: [0; 2],
+            ticks: 1,
+        }));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = slot.lock().unwrap();
+            panic!("interrupted weapon action");
+        });
+
+        let mut recovered = lock_pending(&slot);
+        assert!(recovered.is_none());
+        *recovered = Some(Pending {
+            job: Job::Equip(vec![2]),
+            cells: [0; 2],
+            ticks: 1,
+        });
+        drop(recovered);
+        assert!(matches!(
+            lock_pending(&slot).take().map(|pending| pending.job),
+            Some(Job::Equip(hashes)) if hashes == [2]
+        ));
+    }
 
     #[test]
     fn text_hash_candidates_skip_zero_float_and_sentinel_words() {
@@ -2346,8 +2689,8 @@ mod tests {
         use pengvin_test::Title;
         use std::cell::RefCell;
 
-        const HOST_BASE: usize = 0x1400_0000_0;
-        const HEAP: usize = 0x3000_0000_0;
+        const HOST_BASE: usize = 0x0001_4000_0000;
+        const HEAP: usize = 0x0003_0000_0000;
         const CAT_DB: usize = HEAP;
         const CAT_ROW: usize = HEAP + 0x100;
         const REL_BASE: usize = HEAP + 0x1000;
@@ -2413,7 +2756,7 @@ mod tests {
         put(CAT_ROW, &HASH.to_le_bytes());
         put(CAT_ROW + 0x10, &HASH.to_le_bytes());
         put(CAT_ROW + 0x20, &TEXT_HASH.to_le_bytes());
-        put(REL_BASE + 0x0, &0u64.to_le_bytes());
+        put(REL_BASE, &0u64.to_le_bytes());
         put(ITEM + 0x20, &HASH.to_le_bytes());
         put(ITEM + 0x28, &(INFO as u64).to_le_bytes());
         put(ITEM + 0x60, &TEXT_HASH.to_le_bytes());
@@ -2435,11 +2778,21 @@ mod tests {
             })
             .start::<crate::Menyoo>();
         title.run(|| {
-            let rows = catalog_rows(Engine::open(title.host()).unwrap()).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].hash, HASH);
-            assert_eq!(rows[0].name, "Binoculars");
-            assert!(rows[0].name != "Weapon [0xa120af7b]");
+            let engine = Engine::open(title.host()).unwrap();
+            let startup = catalog_rows(engine).unwrap();
+            assert!(!startup.complete);
+            assert_eq!(startup.rows[0].name, "Binoculars");
+
+            put(WEAPON_TABLE + 0x14, &1u32.to_le_bytes());
+            let ready = catalog_rows(engine).unwrap();
+            assert!(ready.complete);
+            assert_eq!(ready.rows.len(), 1);
+            assert_eq!(ready.rows[0].hash, HASH);
+            assert_eq!(ready.rows[0].name, "Binoculars");
+
+            put(TEXT, b"Field Glasses\0");
+            let updated = catalog_rows(engine).unwrap();
+            assert_eq!(updated.rows[0].name, "Field Glasses");
         });
     }
 
@@ -2498,8 +2851,28 @@ mod tests {
         title.run(|| {
             let host = title.host();
             let player = host.game().player().unwrap();
-            let items = tree_weapon_items(host.natives(), player, Some(Character::Jason));
-            assert_eq!(items, [PISTOL, RIFLE]);
+            for (mut budget, expected, complete) in [
+                (StorageBudget::new(), &[PISTOL, RIFLE][..], true),
+                (
+                    StorageBudget {
+                        calls: 6,
+                        ..StorageBudget::new()
+                    },
+                    &[PISTOL][..],
+                    false,
+                ),
+            ] {
+                let mut items = Vec::new();
+                scan_locker(
+                    host.natives(),
+                    player,
+                    Some(Character::Jason),
+                    &mut budget,
+                    |hash, _| items.push(hash),
+                );
+                assert_eq!(items.as_slice(), expected);
+                assert_eq!(budget.complete, complete);
+            }
         });
     }
 

@@ -6,7 +6,11 @@ A modular DirectX 12 trainer, overlay, and 1:1 shared-world co-op mod menu for W
 
 <img src="docs/screenshots/ui_01_overview.png" alt="Menyoo DX12" width="100%"/>
 
-## Install
+## PengVIn on Linux
+
+The PengVIn port is a separate native story-mode mod. Use the [PengVIn quick start](pengvin/README.md) to build and install it, the [usage guide](pengvin/USAGE.md) for controls and workflows, and the [progress page](pengvin/PROGRESS.md) for what has been verified. The Windows installer below does not apply.
+
+## Install on Windows
 
 1. Download **`Menyoo-DX12-v4.3.2-Windows-x64.zip`** from [Releases](https://github.com/joeplenty/menyoo-dx12/releases/latest) (NOT GitHub's "Code -> Download ZIP" — no Rust or `Cargo.toml` needed) and extract it.
 2. Double-click **`Install-Menyoo.cmd`**, pick **`[1] Trainer`**, **`[2] Online Co-Op`**, or **`[3] Both`** (with optional Chaos & Fun Pack addon), and select your launcher / runner folder — or copy `dxgi.dll` as **`MenyooDX12.dll`** into a runner's `mods\` folder with `menyooStuff\`.
@@ -38,6 +42,7 @@ If your launcher already uses `F7`, change `open_key` under `[settings]` in `men
 
 ## Docs & Source
 
+- [PC/PS5 crossplay architecture](docs/PS5_CROSSPLAY_ARCHITECTURE.md): protocol and relay design.
 - Guides: [Install](docs/INSTALL.md) · [Features](docs/FEATURES.md) · [Multiplayer](docs/MULTIPLAYER.md) · [Dedicated Servers](docs/DEDICATED_SERVERS.md) · [Lua Scripting](docs/LUA_SCRIPTING.md) · [Plugin SDK](docs/PLUGIN_SDK.md) · [Relay Hosting](docs/RELAY_HOSTING.md) · [Wire Protocol](docs/MP_WIRE_PROTOCOL.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Addons](docs/ADDONS_AND_CUSTOMIZATION_GUIDE.md) · [Known Issues](docs/KNOWN_ISSUES.md)
 - Source & License: **100% open-source under the [MIT License](LICENSE)** — full Rust workspace including the DX12 overlay/trainer core (`src/`), universal proxy (`proxy/`), multiplayer protocol & relay (`crates/menyoo-mp-proto`, `crates/menyoo-relay`), dedicated server (`crates/menyoo-server`), standalone launcher (`crates/menyoo-launcher`), plugin SDK (`crates/menyoo-plugin-sdk`), installer, language packs, and docs.
 

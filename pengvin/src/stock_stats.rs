@@ -173,16 +173,35 @@ fn refill_survival_core(memory: Memory, base: usize, core: usize) -> Result<(), 
         .ok_or("The game refused to refill the survival core")
 }
 
-fn reset_metabolism(memory: Memory, base: usize, ent_id: u32) -> Result<(), &'static str> {
+#[derive(Clone, Copy)]
+pub(crate) enum MetabolismReset {
+    Full,
+    TimersOnly,
+}
+
+fn reset_metabolism(
+    memory: Memory,
+    base: usize,
+    ent_id: u32,
+    reset: MetabolismReset,
+) -> Result<(), &'static str> {
     let unavailable = "Player metabolism unavailable";
     let comp = component(memory, base + GET_PED_METABOLISM_COMP, ent_id).ok_or(unavailable)?;
     let f1d8 = read_u8(memory, comp + 0x1d8).ok_or(unavailable)?;
     let f348 = read_u8(memory, comp + 0x348).ok_or(unavailable)?;
     let f290 = read_u8(memory, comp + 0x290).ok_or(unavailable)?;
     let f349 = read_u8(memory, comp + 0x349).ok_or(unavailable)?;
-    let scale = read_f32(memory, comp + 0x374)
-        .filter(|value| value.is_finite())
-        .ok_or(unavailable)?;
+    // Keep the stock one-shot reset, but do not clear the scale field on periodic refills.
+    let clear_scale = match reset {
+        MetabolismReset::Full => {
+            read_f32(memory, comp + 0x374)
+                .filter(|value| value.is_finite())
+                .ok_or(unavailable)?
+                .abs()
+                > 1e-4
+        }
+        MetabolismReset::TimersOnly => false,
+    };
     let zero = |offset: usize| {
         // SAFETY: the address belongs to the live metabolism component resolved above.
         unsafe { memory.write(comp + offset, &0u32.to_le_bytes()) }
@@ -198,7 +217,7 @@ fn reset_metabolism(memory: Memory, base: usize, ent_id: u32) -> Result<(), &'st
     if f1d8 == 0 {
         zero(0x158)?;
     }
-    if scale.abs() > 1e-4 {
+    if clear_scale {
         zero(0x374)?;
     }
     Ok(())
@@ -208,6 +227,7 @@ pub(crate) fn disable_hunger_tiredness(
     host: Host,
     natives: Natives,
     player: Player,
+    reset: MetabolismReset,
 ) -> Result<(), &'static str> {
     let ped = exact_player_ped(host, player)?;
     let base = host.title_base();
@@ -215,7 +235,7 @@ pub(crate) fn disable_hunger_tiredness(
     let ent_id = player_entity_id(memory, ped).ok_or("Player entity ID unavailable")?;
     let core = survival_core(memory, base, ent_id)?;
     let key = protagonist_key(host, base)?;
-    reset_metabolism(memory, base, ent_id)?;
+    reset_metabolism(memory, base, ent_id, reset)?;
     let [a, b] = player.cells();
     for (attribute, target) in [(9u64, 50u64), (10, 0), (15, 50)] {
         let current = unsafe { natives.call::<1>(GET_ATTRIBUTE_RANK, &[a, b, attribute]) }
@@ -266,6 +286,7 @@ pub(crate) fn replenish_all_cores(
     host: Host,
     natives: Natives,
     player: Player,
+    reset: MetabolismReset,
 ) -> Result<(), &'static str> {
     let ped = exact_player_ped(host, player)?;
     let base = host.title_base();
@@ -274,7 +295,7 @@ pub(crate) fn replenish_all_cores(
     let core = survival_core(memory, base, ent_id)?;
     let stamina = component(memory, base + GET_PED_STAMINA_COMP, ent_id)
         .ok_or("Stamina component unavailable")?;
-    reset_metabolism(memory, base, ent_id)?;
+    reset_metabolism(memory, base, ent_id, reset)?;
     call(memory, base + PED_REPLENISH_STAMINA, &[stamina as u64])
         .ok_or("The game refused to refill stamina")?;
     refill_survival_core(memory, base, core)?;
@@ -426,11 +447,12 @@ mod tests_hunger {
         static CASE: Cell<Case> = const { Cell::new(Case::Supported) };
         static STORY: RefCell<Vec<[u64; 3]>> = const { RefCell::new(Vec::new()) };
         static TIMER: Cell<u32> = const { Cell::new(9) };
+        static SCALE: Cell<f32> = const { Cell::new(0.5) };
         static CORE_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     fn fixture(case: Case) -> Title {
-        const BASE: usize = 0x1400_0000_0;
+        const BASE: usize = 0x0001_4000_0000;
         const ENTRY: usize = 0x2400_0000;
         const PED: usize = 0x2500_0000;
         const METAB: usize = 0x2600_0000;
@@ -455,7 +477,7 @@ mod tests_hunger {
                     out.copy_from_slice(&TIMER.with(Cell::get).to_le_bytes());
                 }
                 a if a == METAB + 0x374 && len == 4 => {
-                    out.copy_from_slice(&0.5f32.to_le_bytes());
+                    out.copy_from_slice(&SCALE.get().to_le_bytes());
                 }
                 a if a == CORES + 0x10d30 && len == 8 => out.copy_from_slice(&0u64.to_le_bytes()),
                 _ => return false,
@@ -469,9 +491,11 @@ mod tests_hunger {
                 TIMER.set(u32::from_le_bytes(data.try_into().unwrap()));
                 return true;
             }
-            len == 4
-                && (address == METAB + 0x158
-                    || (address == METAB + 0x374 && CASE.get() != Case::RefusedMetabolismWrite))
+            if address == METAB + 0x374 && len == 4 && CASE.get() != Case::RefusedMetabolismWrite {
+                SCALE.set(f32::from_le_bytes(data.try_into().unwrap()));
+                return true;
+            }
+            address == METAB + 0x158 && len == 4
         }
 
         unsafe extern "C" fn call(
@@ -600,6 +624,36 @@ mod tests_hunger {
                 [0x257E_5BAC, 15, 50]
             ]
         );
+    }
+
+    #[test]
+    fn recurring_hunger_and_core_effects_leave_scale_alone() {
+        let title = fixture(Case::Supported);
+        let ranks = hunger_ranks(&title);
+        title.answer("0x9B2B5774602469A3", |_| [0]);
+        title.answer("0xA062B76B21937A68", |_| [1]);
+        title.answer("0xCB46515410D66217", |_| [100.0f32.to_bits().into()]);
+        title.answer("0x8C63A2329E25363C", |_| []);
+        let mut trainer = Trainer::default();
+        assert!(run_action(&title, &mut trainer, Action::DisableHunger).is_ok());
+        assert!(run_action(&title, &mut trainer, Action::InfiniteCores).is_ok());
+        for keep_hunger in [true, false] {
+            if !keep_hunger {
+                assert!(run_action(&title, &mut trainer, Action::DisableHunger).is_ok());
+            }
+            SCALE.set(1.25);
+            TIMER.set(12);
+            if keep_hunger {
+                *ranks.lock().unwrap() = [85, 40, 70];
+            }
+            title.run(|| {
+                let host = title.host();
+                trainer.maintain(host, host.natives(), host.game().player(), 0.25);
+            });
+            assert_eq!(SCALE.get(), 1.25);
+            assert_eq!(TIMER.get(), 0);
+            assert_eq!(*ranks.lock().unwrap(), [50, 0, 50]);
+        }
     }
 
     #[test]

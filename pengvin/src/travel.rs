@@ -1,6 +1,6 @@
 use pengvin_kit::Entity;
 use pengvin_kit::pengvin_mod::hooks::Natives;
-use pengvin_kit::prelude::{Game, Player, Vec3};
+use pengvin_kit::prelude::{Game, Player, Vec3, Vehicle};
 
 const REQUEST_COLLISION: u64 = 0x9D5F_CC36_F5C8_DF0E;
 const START_SHAPE_TEST: u64 = 0x5CE1_AA79_C886_F927;
@@ -30,11 +30,6 @@ struct Origin {
 pub(crate) struct ReturnLatch(Option<Origin>);
 
 impl ReturnLatch {
-    #[allow(dead_code)]
-    pub(crate) fn is_available(&self) -> bool {
-        self.0.is_some()
-    }
-
     pub(crate) fn return_to_origin(
         &mut self,
         natives: Natives,
@@ -54,11 +49,11 @@ impl ReturnLatch {
 
 pub struct Travel {
     player: [u64; 2],
+    vehicle: Option<[u64; 2]>,
     target: Vec3,
     heading: Option<f32>,
     elapsed: f64,
     collision_after: f64,
-    timeout: f64,
 }
 
 #[repr(C, align(16))]
@@ -224,12 +219,12 @@ fn set_transform(
 fn place(
     natives: Natives,
     player: Player,
+    vehicle: Option<Vehicle>,
     mut at: Vec3,
     heading: Option<f32>,
     on_ground: bool,
     latch: &mut ReturnLatch,
 ) -> Result<(), &'static str> {
-    let vehicle = player.vehicle().filter(|vehicle| vehicle.exists());
     let entity = vehicle.as_deref().unwrap_or(&player);
     let origin = entity.position().map(|at| Origin {
         player: player.cells(),
@@ -264,17 +259,18 @@ impl Travel {
         if !finite(target) {
             return Err("Teleport coordinates must be finite");
         }
+        let vehicle = player.vehicle().filter(|vehicle| vehicle.exists());
         match mode {
             Mode::Exact => {
-                place(natives, player, target, heading, false, latch)?;
+                place(natives, player, vehicle, target, heading, false, latch)?;
                 return Ok(None);
             }
             Mode::PreferLocalFloor => {
                 if let Some(floor) = local_floor(natives, target) {
                     let at = Vec3::new(target.x, target.y, floor);
-                    place(natives, player, at, heading, true, latch)?;
+                    place(natives, player, vehicle, at, heading, true, latch)?;
                 } else {
-                    place(natives, player, target, heading, false, latch)?;
+                    place(natives, player, vehicle, target, heading, false, latch)?;
                 }
                 return Ok(None);
             }
@@ -285,6 +281,7 @@ impl Travel {
                 place(
                     natives,
                     player,
+                    vehicle,
                     Vec3::new(target.x, target.y, z),
                     heading,
                     true,
@@ -298,15 +295,11 @@ impl Travel {
                 let _ = unsafe { natives.call_void(REQUEST_COLLISION, &pack(target)) };
                 Ok(Some(Self {
                     player: player.cells(),
+                    vehicle: vehicle.map(|vehicle| vehicle.cells()),
                     target,
                     heading,
                     elapsed: 0.0,
                     collision_after: 0.1,
-                    timeout: if player.vehicle().is_some() {
-                        VEHICLE_TIMEOUT
-                    } else {
-                        FOOT_TIMEOUT
-                    },
                 }))
             }
         }
@@ -325,8 +318,17 @@ impl Travel {
         else {
             return Some(Err("Teleport cancelled: player no longer available"));
         };
+        let vehicle = player.vehicle().filter(|vehicle| vehicle.exists());
+        if vehicle.map(|vehicle| vehicle.cells()) != self.vehicle {
+            return Some(Err("Teleport cancelled: player changed vehicles"));
+        }
+        let timeout = if self.vehicle.is_some() {
+            VEHICLE_TIMEOUT
+        } else {
+            FOOT_TIMEOUT
+        };
         self.elapsed += dt.max(0.0);
-        if self.elapsed >= self.timeout {
+        if self.elapsed >= timeout {
             return Some(Err("Destination ground did not load; player was not moved"));
         }
         if self.elapsed >= self.collision_after {
@@ -337,7 +339,8 @@ impl Travel {
         if let Probe::Hit(z) = resolve_ground(natives, game, self.target) {
             let at = Vec3::new(self.target.x, self.target.y, z);
             return Some(
-                place(natives, player, at, self.heading, true, latch).map(|()| "Teleported"),
+                place(natives, player, vehicle, at, self.heading, true, latch)
+                    .map(|()| "Teleported"),
             );
         }
         None
@@ -492,7 +495,7 @@ mod tests {
         let host = title.host();
         let mut latch = ReturnLatch::default();
         let mut travel = distant_travel(&title, &mut latch);
-        assert!(!latch.is_available());
+        assert!(latch.0.is_none());
         let moved_while_waiting = [10.25, 42.125, 3.5];
         {
             let mut world = title.world();
@@ -511,6 +514,57 @@ mod tests {
             .run(|| latch.return_to_origin(host.natives(), host.game().player().unwrap()))
             .unwrap();
         assert_eq!(title.world().player.position, moved_while_waiting);
+    }
+
+    #[test]
+    fn pending_ground_travel_cancels_when_entering_or_leaving_a_vehicle() {
+        for started_in_vehicle in [false, true] {
+            let title = Title::start_with(|_| Ok(()));
+            let host = title.host();
+            title.world().vehicle = started_in_vehicle.then(Vehicle::default);
+            let mut latch = ReturnLatch::default();
+            let mut travel = distant_travel(&title, &mut latch);
+            let start = title.world().player.position;
+            {
+                let mut world = title.world();
+                world.vehicle = (!started_in_vehicle).then(Vehicle::default);
+                world.ground = Some(17.0);
+            }
+
+            title.run(|| {
+                let game = host.game();
+                assert_eq!(
+                    travel.poll(host.natives(), game, game.player(), 0.2, &mut latch),
+                    Some(Err("Teleport cancelled: player changed vehicles")),
+                );
+            });
+            assert!(title.calls("0x53E25C7ADC65CCAE").is_empty());
+            assert_eq!(title.world().player.position, start);
+            assert!(latch.0.is_none());
+        }
+    }
+
+    #[test]
+    fn pending_ground_travel_cancels_when_the_vehicle_guid_changes() {
+        let title = Title::start_with(|_| Ok(()));
+        let host = title.host();
+        title.world().vehicle = Some(Vehicle::default());
+        let mut latch = ReturnLatch::default();
+        let mut travel = distant_travel(&title, &mut latch);
+
+        let mut replacement = pengvin_test::VEHICLE;
+        replacement[1] += 1;
+        title.answer("0xE5D157829F6B52FE", move |_| replacement);
+        title.answer("0xD1F0E9882BD42914", |_| [1]);
+        title.world().ground = Some(17.0);
+        title.run(|| {
+            let game = host.game();
+            assert_eq!(
+                travel.poll(host.natives(), game, game.player(), 0.2, &mut latch),
+                Some(Err("Teleport cancelled: player changed vehicles")),
+            );
+        });
+        assert!(title.calls("0x53E25C7ADC65CCAE").is_empty());
     }
 
     #[test]

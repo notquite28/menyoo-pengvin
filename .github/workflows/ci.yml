@@ -66,16 +66,16 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          cargo check -p menyoo-dx12-proxy --no-default-features --features coop,proxy-dxgi
-          cargo check -p menyoo-dx12-proxy --no-default-features --features coop,proxy-version
-          cargo check -p menyoo-dx12-proxy --no-default-features --features coop,proxy-asi
-          cargo check -p menyoo-dx12-proxy --no-default-features --features proxy-dxgi
-          cargo check -p menyoo-dx12-proxy --no-default-features --features coop-standalone,proxy-dxgi
-          cargo check --workspace
+          cargo check --locked -p menyoo-dx12-proxy --no-default-features --features coop,proxy-dxgi
+          cargo check --locked -p menyoo-dx12-proxy --no-default-features --features coop,proxy-version
+          cargo check --locked -p menyoo-dx12-proxy --no-default-features --features coop,proxy-asi
+          cargo check --locked -p menyoo-dx12-proxy --no-default-features --features proxy-dxgi
+          cargo check --locked -p menyoo-dx12-proxy --no-default-features --features coop-standalone,proxy-dxgi
+          cargo check --locked --workspace
 
       - name: Run full workspace tests
         shell: pwsh
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --locked --workspace -- --test-threads=1
 
   linux-server-test:
     name: Linux Server & Relay Tests
@@ -91,4 +91,25 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run server, relay & protocol tests
-        run: cargo test -p menyoo-mp-proto -p menyoo-relay -p menyoo-server
+        run: cargo test --locked -p menyoo-mp-proto -p menyoo-relay -p menyoo-server
+
+  linux-pengvin-test:
+    name: Linux PengVIn Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache PengVIn dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pengvin -> target
+
+      - name: Test PengVIn
+        run: cargo test --manifest-path pengvin/Cargo.toml --locked
+
+      - name: Build PengVIn mod
+        run: cargo build --manifest-path pengvin/Cargo.toml --locked

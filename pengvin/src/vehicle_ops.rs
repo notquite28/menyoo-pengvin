@@ -494,7 +494,7 @@ mod tests {
         use pengvin_test::{PLAYER, Title};
         use std::cell::Cell;
 
-        const BASE: usize = 0x1400_0000_0;
+        const BASE: usize = 0x0001_4000_0000;
         const POOL_OBJ: usize = 0x2400_0000;
         const STORAGE: usize = 0x2500_0000;
         const FLAGS: usize = 0x2600_0000;
@@ -704,7 +704,7 @@ mod tests {
         use pengvin_test::{Title, VEHICLE, Vehicle};
         use std::cell::Cell;
 
-        const BASE: usize = 0x1400_0000_0;
+        const BASE: usize = 0x0001_4000_0000;
         const STORAGE: usize = 0x2400_0000;
         const MOD: usize = 0x2500_0000;
         const VIS: usize = 0x2600_0000;

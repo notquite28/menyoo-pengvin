@@ -14,6 +14,6 @@
 - **Invisible bodyguards / clones:** Set `meta_ped_outfit_store`, `get_ped_metaped_comp`, `lookup_metaped_outfit`, `pick_random_metaped_outfit`, `apply_metaped_outfit_direct`, and `reset_entity_alpha` in your local `rvas.json`.
 - **FOV slider doesn't visually zoom:** Set `hooks.cam_update_callsite`, `hooks.cam_update_orig_target`, and `globals.cam_fov_deg` in `rvas.json`.
 - **FPS drop with menu closed:** Keep persistent HUD widgets (`display_clock`, `display_xyzh`, `display_fps`, etc.) OFF in `menyooConfig.ini` for `0.00 ms` closed overhead.
-- **No preview cards showing:** Re-run `Install-Menyoo.cmd` (copies `assets/Previews/` to `menyooStuff/Previews/`) and turn **Settings → Preview Cards** ON.
+- **No preview cards showing:** Turn **Settings → Show Item Preview PNGs** on. Put custom PNGs in `menyooStuff/Previews/` as described in the [customization guide](ADDONS_AND_CUSTOMIZATION_GUIDE.md).
 - **Default Windows fonts used:** Drop `.ttf`/`.otf` fonts you own into `menyooStuff/Fonts/`.
 - **Vehicles spawning in water / walls:** Move to flat open ground before spawning large vehicles.

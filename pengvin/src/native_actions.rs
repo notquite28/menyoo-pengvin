@@ -364,6 +364,9 @@ pub fn set_velocity_override(natives: Natives, player: Player, velocity: Vec3) -
 }
 
 pub fn set_move_rate(natives: Natives, player: Player, rate: f32) -> bool {
+    if !rate.is_finite() {
+        return false;
+    }
     let [a, b] = player.cells();
     // SAFETY: SET_PED_MOVE_RATE_OVERRIDE takes the ped handle and a finite float.
     unsafe { natives.call_void(0x5AF5_C62E_F7A4_07F0, &[a, b, u64::from(rate.to_bits())]) }
@@ -448,6 +451,9 @@ pub fn script_time_scale(natives: Natives) -> Option<f32> {
 }
 
 pub fn set_time_scale(natives: Natives, scale: f32) -> bool {
+    if !scale.is_finite() {
+        return false;
+    }
     // SAFETY: SET_TIME_SCALE takes one finite float cell.
     unsafe { natives.call_void(0xAF7A_B7A9_697D_509F, &[u64::from(scale.to_bits())]) }
 }

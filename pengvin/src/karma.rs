@@ -152,18 +152,19 @@ pub fn set_tier_target(
     target: Target,
     tier: i32,
 ) -> Result<Vec<Profile>, &'static str> {
+    let tier = usize::try_from(tier).map_err(|_| "Unknown criminal-profile tier")?;
+    let score = match TIERS.get(tier) {
+        Some(&(_, score)) => Some(score),
+        None if tier == TIERS.len() => None, // Irredeemable keeps the current score.
+        None => return Err("Unknown criminal-profile tier"),
+    };
     let mut profiles = Vec::with_capacity(target.keys().len());
     for &key in target.keys() {
-        if tier == 4 {
-            let current = read_key(natives, key)?;
-            profiles.push(apply(natives, key, current.score, IRREDEEMABLE)?);
-        } else {
-            let (_, score) = TIERS
-                .get(tier.max(0) as usize)
-                .copied()
-                .ok_or("Unknown criminal-profile tier")?;
-            profiles.push(apply(natives, key, score, 0)?);
-        }
+        let profile = match score {
+            Some(score) => apply(natives, key, score, 0)?,
+            None => apply(natives, key, read_key(natives, key)?.score, IRREDEEMABLE)?,
+        };
+        profiles.push(profile);
     }
     Ok(profiles)
 }
@@ -454,6 +455,22 @@ pub fn restore(natives: Natives, lock: Lock) -> Result<(), &'static str> {
 #[cfg(test)]
 mod history_tests {
     use super::*;
+
+    #[test]
+    fn invalid_tiers_do_not_touch_either_protagonist() {
+        let title = pengvin_test::Title::start_with(|_| Ok(()));
+        let natives = title.host().natives();
+        title.run(|| {
+            for tier in [-1, i32::MIN, 5] {
+                assert!(matches!(
+                    set_tier_target(natives, Target::Both, tier),
+                    Err("Unknown criminal-profile tier")
+                ));
+            }
+        });
+        assert!(title.calls("0xB99BA0E3611EFFBB").is_empty());
+        assert!(title.calls("0x4FA3A918D3A62600").is_empty());
+    }
 
     #[test]
     fn history_reset_selects_only_requested_live_protagonist_counters() {

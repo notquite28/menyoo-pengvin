@@ -102,34 +102,34 @@ if (-not $SkipBuild) {
         $generatedArtifacts = New-Object System.Collections.ArrayList
 
 if (-not $OnlineOnly) {
-            & cargo build --release --bin menyoo-preview
+            & cargo build --locked --release --bin menyoo-preview
             if ($LASTEXITCODE -ne 0) { throw "cargo build --release --bin menyoo-preview failed" }
-            & cargo build --release -p menyoo-relay --bin menyoo-relay
+            & cargo build --locked --release -p menyoo-relay --bin menyoo-relay
             if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p menyoo-relay failed" }
             if ($BuildAllModes) {
                 $varRoot = Join-Path $RepoRoot "target\release\variants"
                 New-Item -ItemType Directory -Path "$varRoot\trainer", "$varRoot\online", "$varRoot\both" -Force | Out-Null
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc (trainer proxy-dxgi) failed" }
                 Copy-Item -LiteralPath "$RepoRoot\target\release\dxgi.dll" -Destination "$varRoot\trainer\dxgi.dll" -Force
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop-standalone,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features coop-standalone,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc (online proxy-dxgi) failed" }
                 Copy-Item -LiteralPath "$RepoRoot\target\release\dxgi.dll" -Destination "$varRoot\online\dxgi.dll" -Force
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-version --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-version --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc (both proxy-version) failed" }
                 Copy-Item -LiteralPath "$RepoRoot\target\release\dxgi.dll" -Destination "$varRoot\both\version.dll" -Force
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-asi --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-asi --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc (both proxy-asi) failed" }
                 Copy-Item -LiteralPath "$RepoRoot\target\release\dxgi.dll" -Destination "$varRoot\both\MenyooDX12.dll" -Force
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc (both proxy-dxgi) failed" }
                 Copy-Item -LiteralPath "$RepoRoot\target\release\dxgi.dll" -Destination "$varRoot\both\dxgi.dll" -Force
             } else {
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features coop,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc --release -p menyoo-dx12-proxy failed" }
             }
             if (Test-Path -LiteralPath "$RepoRoot\crates\menyoo-chaos-pack\Cargo.toml" -PathType Leaf) {
-                & cargo rustc --release -p menyoo-chaos-pack --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-chaos-pack --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc --release -p menyoo-chaos-pack failed" }
             }
         }
@@ -137,16 +137,16 @@ if (-not $OnlineOnly) {
             if ($OnlineOnly -and (-not $OnlineDll)) {
                 $varOnline = Join-Path $RepoRoot "target\release\variants\online"
                 New-Item -ItemType Directory -Path $varOnline -Force | Out-Null
-                & cargo rustc --release -p menyoo-dx12-proxy --no-default-features --features coop-standalone,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
+                & cargo rustc --locked --release -p menyoo-dx12-proxy --no-default-features --features coop-standalone,proxy-dxgi --lib -- -C link-arg=/DEBUG:NONE
                 if ($LASTEXITCODE -ne 0) { throw "cargo rustc (online proxy-dxgi) failed" }
                 Copy-Item -LiteralPath "$RepoRoot\target\release\dxgi.dll" -Destination "$varOnline\dxgi.dll" -Force
             }
             if (Test-Path -LiteralPath "$RepoRoot\crates\menyoo-server\Cargo.toml" -PathType Leaf) {
-                & cargo build --release -p menyoo-server --bin menyoo-server
+                & cargo build --locked --release -p menyoo-server --bin menyoo-server
                 if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p menyoo-server failed" }
             }
             if (Test-Path -LiteralPath "$RepoRoot\crates\menyoo-launcher\Cargo.toml" -PathType Leaf) {
-                & cargo build --release -p menyoo-launcher --bin menyoo-online-launcher
+                & cargo build --locked --release -p menyoo-launcher --bin menyoo-online-launcher
                 if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p menyoo-launcher failed" }
             }
         }

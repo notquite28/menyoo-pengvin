@@ -57,8 +57,10 @@ pub fn read(host: Host, natives: Natives) -> Result<i32, &'static str> {
 }
 
 pub fn set(host: Host, natives: Natives, points: i32) -> Result<(), &'static str> {
+    if !(0..=100).contains(&points) {
+        return Err("Relationship points must be between 0 and 100");
+    }
     let object = object(host)?;
-    let points = points.clamp(0, 100);
     let high = read_i32(host, object + 0x188).ok_or("Relationship bounds unavailable")?;
     let low = read_i32(host, object + 0x18C).ok_or("Relationship bounds unavailable")?;
     let blocked = read_u8(host, object + 0x191).ok_or("Relationship state unavailable")?;

@@ -23,6 +23,9 @@ pub mod coop;
 #[cfg(not(feature = "coop"))]
 #[path = "coop_stub.rs"]
 pub mod coop;
+#[cfg(all(test, feature = "coop"))]
+#[path = "coop_stub.rs"]
+mod coop_stub_parity;
 pub mod d3d12_quad;
 pub mod gpu;
 pub mod hook;

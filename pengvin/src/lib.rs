@@ -21,6 +21,7 @@ mod world_ops;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,7 @@ const ROWS: usize = 8;
 const MAX_FAVORITES: usize = 64;
 const MAX_FAVORITES_BYTES: u64 = 32 * 1024;
 const FAVORITES_FILE: &str = "MenuFavourites.tsv";
+const CASH_REFRESH_SECONDS: f64 = 0.25;
 const PAD_OPEN: u32 = PAD_RIGHT_SHOULDER | PAD_DPAD_DOWN;
 const PAD_PAGING: u32 = PAD_LEFT_SHOULDER | PAD_RIGHT_SHOULDER;
 const THEMES: &[&str] = &["Modern", "Classic"];
@@ -844,6 +846,7 @@ struct Menu {
     individual_cores: [bool; 2],
     relationship_locked: bool,
     cash_balances: Option<(i64, i64)>,
+    cash_poll: Option<([u64; 2], f64)>,
     prompt: Option<Prompt>,
     notice: Option<Notice>,
 }
@@ -1663,6 +1666,10 @@ impl NativeMod for Menyoo {
             menu.expire_spawn_reply(now);
             menu.drain_prompt_text(self.host);
             let request = menu.queued.take();
+            if !menu.open || menu.page != Page::Cash {
+                menu.cash_poll = None;
+                menu.cash_balances = None;
+            }
             if matches!(request, Some(Request::Spawn(_))) {
                 menu.pending = Some(now);
                 menu.status = "Waiting for PengVIn to spawn the vehicle...".into();
@@ -1768,26 +1775,15 @@ impl NativeMod for Menyoo {
         if ready && let Some(result) = trainer.confirm_tracker(natives, dt) {
             self.menu.lock().unwrap().status = result.into();
         }
-        if let Some(result) = trainer.poll_cash(self.host, player.is_some()) {
+        let cash_result = trainer.poll_cash(self.host, player.is_some());
+        let cash_settled = cash_result.is_some();
+        if let Some(result) = cash_result {
             let mut menu = self.menu.lock().unwrap();
             if open_page == Some(Page::Cash) {
                 menu.status = result;
             } else {
                 menu.show_notice(result, 5000);
             }
-        }
-        if open_page == Some(Page::Cash) {
-            let balances = player.and_then(|player| {
-                crate::cash::balances(self.host)
-                    .ok()
-                    .map(|balances| (balances.pocket, balances.buckme))
-                    .or_else(|| {
-                        stock_stats::cash(natives, player)
-                            .ok()
-                            .map(|balances| (balances.pocket, balances.buckme))
-                    })
-            });
-            self.menu.lock().unwrap().cash_balances = balances;
         }
         if let Some(SpawnFollowup {
             snapshot,
@@ -1914,6 +1910,43 @@ impl NativeMod for Menyoo {
             if let Some(status) = end {
                 *runner = None;
                 self.menu.lock().unwrap().status = status;
+            }
+        }
+        if open_page == Some(Page::Cash) {
+            let mut menu = self.menu.lock().unwrap();
+            if let Some(player) = player {
+                let cells = player.cells();
+                let (last, remaining) = menu.cash_poll.get_or_insert((cells, 0.0));
+                *remaining -= dt.max(0.0);
+                if *last != cells
+                    || *remaining <= 0.0
+                    || cash_settled
+                    || matches!(
+                        request,
+                        Some(Request::Action(
+                            Action::RefreshCash
+                                | Action::AddPocket(_)
+                                | Action::RemovePocket(_)
+                                | Action::ZeroPocket
+                                | Action::AddBuckMe(_)
+                                | Action::RemoveBuckMe(_)
+                                | Action::ZeroBuckMe
+                        ))
+                    )
+                {
+                    menu.cash_poll = Some((cells, CASH_REFRESH_SECONDS));
+                    drop(menu);
+                    let balances = cash::balances(self.host)
+                        .map(|balances| (balances.pocket, balances.buckme))
+                        .or_else(|_| {
+                            stock_stats::cash(natives, player)
+                                .map(|balances| (balances.pocket, balances.buckme))
+                        });
+                    self.menu.lock().unwrap().cash_balances = balances.ok();
+                }
+            } else {
+                menu.cash_poll = None;
+                menu.cash_balances = None;
             }
         }
         if let Err(error) = trainer.tick_world(self.host, player) {
@@ -2661,11 +2694,20 @@ fn save_favorites(path: &Path, favorites: impl Iterator<Item = Favorite>) -> io:
         text.push('\n');
     }
 
-    let temporary = path.with_extension("tsv.tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("tsv.{}.{serial}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
     let written = file.write_all(text.as_bytes());
     drop(file);
     let saved = written.and_then(|()| fs::rename(&temporary, path));
@@ -3415,8 +3457,8 @@ mod tests {
         use std::cell::{Cell, RefCell};
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-        const BASE: usize = 0x1400_0000_0;
-        const ENTRY: usize = 0x2000_0000_0;
+        const BASE: usize = 0x0001_4000_0000;
+        const ENTRY: usize = 0x0002_0000_0000;
         const FATIGUE: u64 = 1 << 10;
         const ALL: u64 = FATIGUE | (1 << 17) | (1 << 23);
         thread_local! {
@@ -5055,28 +5097,31 @@ mod tests {
         expected.push(("Player", "Clear Wanted Level"));
         assert_eq!(read_rows(&path), expected);
 
-        let original = fs::read(&path).unwrap();
         let temporary = title.data_dir().join("MenuFavourites.tsv.tmp");
-        fs::write(&temporary, "another writer").unwrap();
+        fs::write(&temporary, "abandoned write").unwrap();
         for vk in [VK_BACK, VK_RETURN, VK_UP, VK_TAB] {
             title.press(vk);
         }
-        let draw = title.draw();
         assert!(
-            draw.texts()
-                .iter()
-                .any(|text| text.starts_with("Couldn't save favorites: "))
+            title
+                .draw()
+                .texts()
+                .contains(&"Unpinned Clear Wanted Level")
         );
-        assert!(draw.texts().contains(&"64 / 64"));
-        assert!(draw.texts().contains(&"Clear Wanted Level"));
-        assert_eq!(fs::read(&path).unwrap(), original);
-        assert_eq!(fs::read_to_string(&temporary).unwrap(), "another writer");
+        expected.pop();
+        assert_eq!(read_rows(&path), expected);
+        assert_eq!(fs::read_to_string(&temporary).unwrap(), "abandoned write");
 
         let rename_conflict = title.data_dir().join("RenameConflict.tsv");
         fs::create_dir(&rename_conflict).unwrap();
         assert!(save_favorites(&rename_conflict, std::iter::empty()).is_err());
         assert!(rename_conflict.is_dir());
-        assert!(!rename_conflict.with_extension("tsv.tmp").exists());
+        let temps: Vec<_> = fs::read_dir(title.data_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert_eq!(temps, [temporary]);
 
         let short = title.data_dir().join("Short.tsv");
         fs::write(
@@ -5300,6 +5345,61 @@ mod tests {
         assert!(texts.contains("BuckMe: Add +$1,000"));
         assert!(texts.contains("BuckMe: Remove -$1,000"));
         assert!(texts.contains("BuckMe: Set to $0"));
+
+        let reads = || title.calls("0xF130826A5222E183").len();
+        let initial = reads();
+        title.wait(100);
+        assert_eq!(reads(), initial);
+        title.wait(200);
+        assert_eq!(reads(), initial + 2);
+        title.press(VK_RETURN);
+        assert!(reads() > initial + 2);
+
+        title.world().loaded = false;
+        title.frame();
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Refresh: show current balances")
+        );
+        title.world().loaded = true;
+        let before = reads();
+        title.frame();
+        assert_eq!(reads(), before + 2);
+    }
+
+    #[test]
+    fn invalid_relationship_points_and_nonfinite_native_rates_are_rejected() {
+        let title = Title::start::<Menyoo>();
+        let host = title.host();
+        title.answer("0x5AF5C62EF7A407F0", |_| []);
+        title.answer("0xAF7AB7A9697D509F", |_| []);
+        title.run(|| {
+            let natives = host.natives();
+            let player = host.game().player().unwrap();
+            for points in [-1, 101] {
+                assert_eq!(
+                    relationship::set(host, natives, points),
+                    Err("Relationship points must be between 0 and 100"),
+                );
+            }
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(!native_actions::set_move_rate(natives, player, value));
+                assert!(!native_actions::set_time_scale(natives, value));
+            }
+            assert!(native_actions::set_move_rate(natives, player, 1.25));
+            assert!(native_actions::set_time_scale(natives, 0.5));
+        });
+        let [a, b] = pengvin_test::PLAYER;
+        assert_eq!(
+            title.calls("0x5AF5C62EF7A407F0"),
+            [vec![a, b, 1.25f32.to_bits().into()]]
+        );
+        assert_eq!(
+            title.calls("0xAF7AB7A9697D509F"),
+            [vec![u64::from(0.5f32.to_bits())]]
+        );
     }
 
     #[test]

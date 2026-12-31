@@ -52,6 +52,7 @@ impl TrackedSpawn {
         }
         let natives = host.natives();
         if !self.same_slot(host)
+            || exists(natives, self.guid) != Some(true)
             || !model_has_seats(natives, self.model)
             || !driver_empty(natives, self.guid)
         {
@@ -400,6 +401,73 @@ fn unique_candidate<T>(found: &mut Option<T>, candidate: T) -> Result<(), &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pengvin_kit::prelude::Kit;
+
+    #[test]
+    fn tracked_spawn_requires_a_live_guid_even_when_the_slot_matches() {
+        const BASE: usize = 0x0001_4000_0000;
+        const HEADER: usize = 0x2000_0000;
+        const POOL: Pool = Pool {
+            storage: 0x3000_0000,
+            slots: 0x4000_0000,
+            capacity: 1,
+        };
+
+        unsafe extern "C" fn read(address: usize, out: *mut u8, len: usize) -> bool {
+            // SAFETY: the test host supplies a writable buffer of `len` bytes.
+            let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
+            match (address, len) {
+                (a, 8) if a == BASE + POOL_RVA => out.copy_from_slice(&HEADER.to_le_bytes()),
+                (HEADER, 0x38) => {
+                    out.fill(0);
+                    out[..8].copy_from_slice(&POOL.storage.to_le_bytes());
+                    out[8..12].copy_from_slice(&0x100u32.to_le_bytes());
+                    out[12..16].copy_from_slice(&1u32.to_le_bytes());
+                    out[0x28..0x30].copy_from_slice(&POOL.slots.to_le_bytes());
+                    out[0x30..0x34].copy_from_slice(&MASK.to_le_bytes());
+                }
+                (a, 4) if a == POOL.slots => out.copy_from_slice(&MASK.to_le_bytes()),
+                _ => return false,
+            }
+            true
+        }
+
+        let title = pengvin_test::Title::builder()
+            .host(|host| {
+                host.title_timestamp = 1_794_606_036;
+                host.title_base = BASE;
+                host.title_image_size = (POOL_RVA + 9) as u32;
+                host.memory.read = read;
+            })
+            .start_with(|_| Ok(()));
+        title.answer("0x00C5E83C65A878C9", |_| [2]);
+        title.answer("0x8F49AC9944BF22DD", |_| [0, 0]);
+        title.answer("0x61E3F9C208A4F29D", |_| []);
+        let spawn = TrackedSpawn {
+            pool: POOL,
+            slot_addr: POOL.slots,
+            slot: MASK,
+            guid: [12, 34],
+            model: 56,
+        };
+        let host = title.host();
+        let seat = || title.run(|| spawn.seat(host, host.game().player().unwrap()));
+
+        title.answer("0xD1F0E9882BD42914", |_| [0]);
+        assert_eq!(seat(), Err("Spawned; driver seat not available"));
+        assert!(title.calls("0x61E3F9C208A4F29D").is_empty());
+
+        title.answer("0xD1F0E9882BD42914", |args| {
+            assert_eq!(args, [12, 34]);
+            [1]
+        });
+        assert_eq!(seat(), Ok(()));
+        let [a, b] = pengvin_test::PLAYER;
+        assert_eq!(
+            title.calls("0x61E3F9C208A4F29D"),
+            [vec![a, b, 12, 34, u32::MAX.into()]]
+        );
+    }
 
     #[test]
     fn seatless_models_fail_the_native_seat_check() {

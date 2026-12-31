@@ -629,14 +629,15 @@ pub(crate) fn begin(host: Host, bucket: Bucket, edit: Edit) -> CashResult<Start>
                     remaining = 0;
                 }
             }
-            if remaining == amount {
+            let accepted = amount - remaining;
+            if accepted == 0 {
                 return Err(if bucket == Bucket::Bank && cap == 0 && before == 0 {
                     "BuckMe Checking is not set up in this save"
                 } else {
                     "The game refused the deposit"
                 });
             }
-            before.saturating_add(amount)
+            before.saturating_add(accepted)
         }
         Edit::Remove(_) | Edit::Zero => {
             let mut remaining = match edit {
@@ -718,6 +719,43 @@ fn report(inv: &Inventory, bucket: Bucket, edit: Edit, before: i64) -> CashResul
     Ok(status)
 }
 
+impl Pending {
+    pub(crate) fn tick(&mut self, host: Host) -> Option<CashResult<String>> {
+        self.ticks = self.ticks.checked_sub(1)?;
+        (self.ticks == 0).then(|| self.finish(host))
+    }
+
+    fn finish(&self, host: Host) -> CashResult<String> {
+        let inv = Inventory::open(host)?;
+        if inv.entity_id != self.entity_id || inv.primary != self.primary {
+            return Err("Cash confirmation cancelled: active inventory changed");
+        }
+        if matches!(self.edit, Edit::Add(_)) {
+            let current = inv.balance(self.bucket)?;
+            if current >= self.before
+                && current < self.target
+                && let Some(stack) = inv
+                    .stacks(self.bucket, true)?
+                    .iter()
+                    .max_by_key(|stack| stack.amount)
+            {
+                let cap_balance = if self.bucket == Bucket::Bank {
+                    inv.slot_balance(CHECKING_SLOT)?
+                } else {
+                    current
+                };
+                // Keep an already committed partial deposit even if fallback has no more headroom.
+                let result =
+                    fallback_add(&inv, stack, cap_balance, self.cap, self.target - current);
+                if current == self.before {
+                    result?;
+                }
+            }
+        }
+        report(&inv, self.bucket, self.edit, self.before)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,7 +766,7 @@ mod tests {
     fn title_base() -> usize {
         constructor_mock as *const () as usize - ADD_CTOR
     }
-    const PED: usize = 0x2000_0000_0;
+    const PED: usize = 0x0002_0000_0000;
     const INV: usize = PED + 0x1000;
     const INNER: usize = PED + 0x2000;
     const TABLE: usize = PED + 0x3000;
@@ -753,6 +791,7 @@ mod tests {
         writes: usize,
         publishes: usize,
         search_miss: bool,
+        reject_add: Option<usize>,
         empty_pocket: bool,
         in_guard: bool,
         constructor_fault: bool,
@@ -768,6 +807,7 @@ mod tests {
                 writes: 0,
                 publishes: 0,
                 search_miss: false,
+                reject_add: None,
                 empty_pocket: false,
                 in_guard: false,
                 constructor_fault: false,
@@ -879,7 +919,7 @@ mod tests {
                 && ledger.in_guard
                 && item_hash == CASH_ITEM
                 && mode == 0
-                && reason == ADD_REASONS[0] as u32
+                && ADD_REASONS.contains(&u64::from(reason))
                 && existing
                     == if ledger.search_miss {
                         guid(index)
@@ -980,8 +1020,10 @@ mod tests {
                     let Some(request) = ledger.request.take() else {
                         return false;
                     };
-                    ledger.queued.push(request);
-                    unsafe { (args[1] as *mut u32).write(123) };
+                    if ledger.reject_add != Some(request.0) {
+                        ledger.queued.push(request);
+                        unsafe { (args[1] as *mut u32).write(123) };
+                    }
                     0
                 }
                 ADD_DTOR if len == 1 => 0,
@@ -1040,7 +1082,9 @@ mod tests {
                 }
             }
         });
-        pending.tick(host).unwrap()
+        let result = pending.tick(host).unwrap();
+        assert!(pending.tick(host).is_none());
+        result
     }
 
     #[test]
@@ -1116,7 +1160,32 @@ mod tests {
     }
 
     #[test]
-    fn deposit_falls_back_only_after_a_noop_and_withdrawal_never_writes_quantity() {
+    fn partial_deposit_falls_back_only_for_accepted_transactions() {
+        let title = title();
+        title.run(|| {
+            let host = title.host();
+            for commit in [true, false] {
+                LEDGER.with_borrow_mut(|ledger| {
+                    *ledger = Ledger {
+                        reject_add: Some(CHECKING_TIER),
+                        ..Ledger::default()
+                    };
+                });
+                let deposit = pending(host, Bucket::Bank, Edit::Add(2_000));
+                assert_eq!(
+                    settle(host, deposit, commit).unwrap(),
+                    "BuckMe +$250 | Now $2750"
+                );
+                LEDGER.with_borrow(|ledger| {
+                    assert_eq!(ledger.writes, usize::from(!commit));
+                    assert_eq!(ledger.publishes, 1);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn an_unapplied_deposit_can_fall_back_but_a_withdrawal_never_writes_quantity() {
         let title = title();
         title.run(|| {
             let host = title.host();
@@ -1215,42 +1284,5 @@ mod tests {
             );
             assert_eq!(balances(host).unwrap().buckme, 3_500);
         });
-    }
-}
-
-impl Pending {
-    pub(crate) fn tick(&mut self, host: Host) -> Option<CashResult<String>> {
-        self.ticks -= 1;
-        (self.ticks == 0).then(|| self.finish(host))
-    }
-
-    fn finish(&self, host: Host) -> CashResult<String> {
-        let inv = Inventory::open(host)?;
-        if inv.entity_id != self.entity_id || inv.primary != self.primary {
-            return Err("Cash confirmation cancelled: active inventory changed");
-        }
-        if matches!(self.edit, Edit::Add(_)) {
-            let current = inv.balance(self.bucket)?;
-            if current >= self.before
-                && current < self.target
-                && let Some(stack) = inv
-                    .stacks(self.bucket, true)?
-                    .iter()
-                    .max_by_key(|stack| stack.amount)
-            {
-                let cap_balance = if self.bucket == Bucket::Bank {
-                    inv.slot_balance(CHECKING_SLOT)?
-                } else {
-                    current
-                };
-                // Keep an already committed partial deposit even if fallback has no more headroom.
-                let result =
-                    fallback_add(&inv, stack, cap_balance, self.cap, self.target - current);
-                if current == self.before {
-                    result?;
-                }
-            }
-        }
-        report(&inv, self.bucket, self.edit, self.before)
     }
 }

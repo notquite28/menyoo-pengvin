@@ -286,14 +286,40 @@ pub fn unpack_veh_throttle_brake(packed: i8, veh_flags: u16) -> (f32, f32) {
 
 #[inline]
 pub fn distance_tiered_tx_interval_ms(dist_m: f32) -> u64 {
-    if !dist_m.is_finite() || dist_m < 35.0 {
-        25
-    } else if dist_m < 150.0 {
+    if !dist_m.is_finite() || dist_m < 0.0 {
         33
-    } else if dist_m < 260.0 {
+    } else if dist_m < 35.0 {
+        25
+    } else if dist_m <= 150.0 {
+        33
+    } else if dist_m <= 260.0 {
         66
     } else {
         250
+    }
+}
+
+#[cfg(all(test, feature = "coop"))]
+#[test]
+fn distance_tiered_tx_interval_matches_protocol() {
+    for meters in [
+        f32::NAN,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        -1.0,
+        0.0,
+        34.99,
+        35.0,
+        150.0,
+        150.01,
+        260.0,
+        260.01,
+    ] {
+        assert_eq!(
+            distance_tiered_tx_interval_ms(meters),
+            menyoo_mp_proto::sync_math::distance_tiered_tx_interval_ms(meters),
+            "{meters} m",
+        );
     }
 }
 

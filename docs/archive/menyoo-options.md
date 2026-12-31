@@ -1,5 +1,7 @@
 # Menyoo DX12 options for the PengVIn QoL trainer
 
+Archived planning notes. For what the port supports now, see the [PengVIn usage guide](../../pengvin/USAGE.md).
+
 Keep actions that save time, recover from a problem, or make a free-roam setup easy to repeat. Put difficulty-changing cheats under explicit sandbox controls, not in normal story-mode defaults. These are recommendations, not claims of stock Nightly support.
 
 ## Recommended QoL shortlist

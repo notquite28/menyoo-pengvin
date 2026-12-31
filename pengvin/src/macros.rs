@@ -88,6 +88,9 @@ fn parse(name: String, source: &str) -> Result<Macro, String> {
         let fail = |why| format!("line {}: {why}", line + 1);
         if command == "repeat" {
             let count: usize = args.parse().map_err(|_| fail("invalid repeat count"))?;
+            if count == 0 {
+                return Err(fail("repeat count must be at least 1"));
+            }
             if count > 100 || blocks.len() >= MAX_DEPTH {
                 return Err(fail("repeat limit exceeded"));
             }
@@ -304,6 +307,7 @@ mod tests {
         for source in [
             "set_time 18\ngive_item 1",
             "repeat 2\nnotify one",
+            "notify first\nrepeat 0\nnotify skipped\nend",
             "repeat 100\nrepeat 100\nnotify one\nend\nend",
             "teleport 1 NaN 3",
         ] {

@@ -8,6 +8,7 @@ use crate::cash::{self, Bucket};
 use crate::heat;
 use crate::karma;
 use crate::native_actions::{self, TrackerCheck};
+use crate::stock_stats::MetabolismReset;
 use crate::{relationship, stock_stats, travel, waypoints};
 use std::path::Path;
 
@@ -518,10 +519,20 @@ impl Trainer {
         self.refresh_drunk(natives, player);
         let _ = self.refresh_buffs(natives, player);
         if self.disable_hunger {
-            let _ = stock_stats::disable_hunger_tiredness(host, natives, player);
+            let _ = stock_stats::disable_hunger_tiredness(
+                host,
+                natives,
+                player,
+                MetabolismReset::TimersOnly,
+            );
         }
         if self.infinite_cores {
-            let _ = stock_stats::replenish_all_cores(host, natives, player);
+            let _ = stock_stats::replenish_all_cores(
+                host,
+                natives,
+                player,
+                MetabolismReset::TimersOnly,
+            );
         } else {
             for core in [stock_stats::Core::Armor, stock_stats::Core::Survival] {
                 if self.individual_cores[core as usize]
@@ -889,7 +900,12 @@ impl Trainer {
                     self.disable_hunger = false;
                     "Disable hunger and tiredness off"
                 } else {
-                    stock_stats::disable_hunger_tiredness(host, natives, player)?;
+                    stock_stats::disable_hunger_tiredness(
+                        host,
+                        natives,
+                        player,
+                        MetabolismReset::Full,
+                    )?;
                     self.disable_hunger = true;
                     "Disable hunger and tiredness on"
                 }
@@ -899,7 +915,7 @@ impl Trainer {
                     self.infinite_cores = false;
                     "Infinite Cores off"
                 } else {
-                    stock_stats::replenish_all_cores(host, natives, player)?;
+                    stock_stats::replenish_all_cores(host, natives, player, MetabolismReset::Full)?;
                     self.infinite_cores = true;
                     "Infinite Cores on"
                 }
@@ -956,7 +972,7 @@ impl Trainer {
                 "Checkpoint restart requested"
             }
             RefillAllCores => {
-                stock_stats::replenish_all_cores(host, natives, player)?;
+                stock_stats::replenish_all_cores(host, natives, player, MetabolismReset::Full)?;
                 "All cores refilled"
             }
             StealNearestCar => {
