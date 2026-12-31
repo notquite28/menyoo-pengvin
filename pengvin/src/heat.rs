@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn wipe_heat_is_a_single_pass_and_new_crime_can_restore_stars() {
         use crate::Menyoo;
-        use pengvin_kit::prelude::{VK_F7, VK_RETURN, VK_UP};
+        use pengvin_kit::prelude::{VK_DOWN, VK_F7, VK_RETURN, VK_UP};
         use pengvin_test::{PLAYER, Title};
         use std::cell::Cell;
         use std::sync::Arc;
@@ -427,7 +427,7 @@ mod tests {
         title.answer("0x5A5BA7E8701DD98A", |_| []);
         title.answer("0x8173B594DC070A03", |_| []);
         HEAT_READABLE.set(false);
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
+        for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
         assert!(title.draw().texts().contains(&RECORD_UNAVAILABLE));

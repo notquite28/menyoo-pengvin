@@ -1,4 +1,7 @@
-use pengvin_kit::pengvin_mod::hooks::Natives;
+use pengvin_kit::pengvin_mod::{
+    hooks::Natives,
+    input::{PAD_A, VK_LSHIFT, VK_RSHIFT, VK_SHIFT},
+};
 use pengvin_kit::prelude::*;
 
 use crate::cash::{self, Bucket};
@@ -16,6 +19,7 @@ const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
 const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
 const IS_PED_VAULTING: u64 = 0x0A8C_F4A1_EE83_8F2E;
 const IS_PED_DIVING: u64 = 0x9010_64EE_AAD8_47DB;
+const IS_PED_SWIMMING_UNDER_WATER: u64 = 0xAC66_D0CB_3FDB_7965;
 const IS_PED_GETTING_UP: u64 = 0x0D0F_F113_D58B_1E2A;
 const IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
 const IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
@@ -46,12 +50,16 @@ pub enum Action {
     DrunkMode,
     AutoClean,
     NoSlowMo,
-    NeverDrown,
-    InfiniteBreath,
+    UnlimitedBreath,
     Unstick,
     ForceRagdoll,
     UseScenario,
     FixWorldPrompts,
+    ClearFatigue,
+    FreshFace,
+    DisableHunger,
+    InfiniteCores,
+    RefillAllCores,
     ClearWanted,
     SetWanted(u8),
     PlaceWaypoint(Vec3),
@@ -59,8 +67,10 @@ pub enum Action {
     WipeHeat,
     GodMode(Option<bool>),
     NeverWanted(Option<bool>),
-    Repair,
-    Clean,
+    RepairAndClean,
+    StealNearestCar,
+    SetLicensePlate([u8; 8]),
+    SaveCurrentVehicle([u8; 32]),
     EngineOn,
     EngineOff,
     RemoveTracker,
@@ -124,7 +134,8 @@ pub struct Trainer {
     drunk_mode: bool,
     auto_clean: bool,
     no_slowmo: bool,
-    infinite_breath: bool,
+    disable_hunger: bool,
+    infinite_cores: bool,
     effect_clock: f64,
     move_player: Option<[u64; 2]>,
     run_integral: f32,
@@ -141,6 +152,7 @@ pub struct Trainer {
     tracker_checks: Vec<TrackerCheck>,
     travel: Option<(ActionSource, travel::Travel)>,
     wanted_check: Option<WantedCheck>,
+    cash_pending: Option<cash::Pending>,
     notice: Option<String>,
 }
 
@@ -161,11 +173,47 @@ impl Trainer {
             || self.drunk_mode
             || self.auto_clean
             || self.no_slowmo
+            || self.disable_hunger
+            || self.infinite_cores
             || self.relationship_lock.is_some()
             || !self.karma_lock.is_empty()
             || !self.tracker_checks.is_empty()
             || self.travel.is_some()
             || self.wanted_check.is_some()
+            || self.cash_pending.is_some()
+    }
+
+    pub(crate) fn poll_cash(&mut self, host: Host, ready: bool) -> Option<String> {
+        if !ready {
+            return self
+                .cash_pending
+                .take()
+                .map(|_| "Cash confirmation cancelled: story mode not ready".into());
+        }
+        let result = self.cash_pending.as_mut()?.tick(host)?;
+        self.cash_pending = None;
+        Some(result.unwrap_or_else(str::to_owned))
+    }
+
+    fn edit_cash(
+        &mut self,
+        host: Host,
+        bucket: Bucket,
+        edit: cash::Edit,
+    ) -> Result<&'static str, &'static str> {
+        if self.cash_pending.is_some() {
+            return Err("Wait for the pending cash transaction");
+        }
+        match cash::begin(host, bucket, edit)? {
+            cash::Start::Pending(pending) => {
+                self.cash_pending = Some(pending);
+                Ok("Waiting for the game to update the balance...")
+            }
+            cash::Start::Finished(message) => {
+                self.notice = Some(message);
+                Ok("Balance checked")
+            }
+        }
     }
 
     fn protect(&mut self, next: Option<Entity>) {
@@ -198,13 +246,48 @@ impl Trainer {
         }
     }
 
-    fn refresh_move(&mut self, natives: Natives, player: Player, dt: f64) {
+    pub(crate) fn boost_swim(&self, host: Host, natives: Natives, player: Player) {
+        let input = host.input();
+        if !self.fast_swim || !input.window_focused() {
+            return;
+        }
+        let keyboard = input.is_key_down(b'W')
+            && [VK_SHIFT, VK_LSHIFT, VK_RSHIFT]
+                .into_iter()
+                .any(|key| input.is_key_down(key));
+        if !keyboard
+            && !input
+                .pad_state(0)
+                .is_some_and(|pad| pad.left_y > 0.25 && pad.buttons & PAD_A != 0)
+        {
+            return;
+        }
+        // Unlike the upstream sea-level cutoff, these flags also work in elevated water.
+        if !(player.is_swimming()
+            || native_actions::query_bool(natives, player, IS_PED_SWIMMING_UNDER_WATER)
+                == Some(true))
+            || player.vehicle().is_some()
+        {
+            return;
+        }
+        if let Some(dir) = native_actions::camera_forward(natives)
+            .or_else(|| native_actions::forward_vector(natives, player))
+        {
+            let _ = native_actions::set_velocity_override(
+                natives,
+                player,
+                Vec3::new(dir.x * 13.5, dir.y * 13.5, dir.z * 7.0),
+            );
+        }
+    }
+
+    fn refresh_run(&mut self, natives: Natives, player: Player, dt: f64) {
         let cells = player.cells();
         if self.move_player.is_some_and(|old| old != cells) {
             self.clear_move_override(natives, player);
             self.reset_run_controller();
         }
-        if !self.fast_run && !self.fast_swim {
+        if !player.is_on_foot() || player.is_swimming() {
             self.clear_move_override(natives, player);
             self.reset_run_controller();
             return;
@@ -214,28 +297,6 @@ impl Trainer {
         let _ = native_actions::set_move_rate(natives, player, 1.15);
         let dt = dt.clamp(0.0, 0.1) as f32;
         let flag = |native| native_actions::query_bool(natives, player, native).unwrap_or(false);
-        if self.fast_swim && player.is_swimming() {
-            self.reset_run_controller();
-            if player.position().is_none_or(|position| position.z <= 1.2)
-                && let Some(v) = native_actions::speed_vector(natives, player)
-            {
-                let hs = (v.x * v.x + v.y * v.y).sqrt();
-                if hs > 0.15 {
-                    let forward = native_actions::forward_vector(natives, player)
-                        .map_or(0.0, |forward| forward.z);
-                    let _ = native_actions::set_velocity_override(
-                        natives,
-                        player,
-                        Vec3::new(v.x / hs * 13.5, v.y / hs * 13.5, forward * 7.0),
-                    );
-                }
-            }
-            return;
-        }
-        if !self.fast_run || !player.is_on_foot() || player.is_swimming() {
-            self.reset_run_controller();
-            return;
-        }
         let Some(v) = native_actions::speed_vector(natives, player) else {
             self.reset_run_controller();
             return;
@@ -388,10 +449,16 @@ impl Trainer {
         }
     }
 
-    fn refresh_effects(&mut self, natives: Natives, player: Player) {
+    fn refresh_effects(&mut self, host: Host, natives: Natives, player: Player) {
         self.refresh_ragdoll(natives, player);
         self.refresh_unflinchable(natives, player);
         self.refresh_drunk(natives, player);
+        if self.disable_hunger {
+            let _ = stock_stats::disable_hunger_tiredness(host, natives, player);
+        }
+        if self.infinite_cores {
+            let _ = stock_stats::replenish_all_cores(host, natives, player);
+        }
         if self.auto_clean {
             native_actions::clean_player(natives, player);
             if let Some(vehicle) = player.vehicle() {
@@ -444,10 +511,10 @@ impl Trainer {
             self.effect_clock += dt.max(0.0);
             if self.effect_clock >= 0.25 {
                 self.effect_clock = 0.0;
-                self.refresh_effects(natives, player);
+                self.refresh_effects(host, natives, player);
             }
-            if self.fast_run || self.fast_swim || self.move_player.is_some() {
-                self.refresh_move(natives, player, dt);
+            if self.fast_run {
+                self.refresh_run(natives, player, dt);
             }
         }
         if let Some(target) = self.relationship_lock {
@@ -485,6 +552,14 @@ impl Trainer {
         self.infinite_focus
     }
 
+    pub fn disable_hunger(&self) -> bool {
+        self.disable_hunger
+    }
+
+    pub fn infinite_cores(&self) -> bool {
+        self.infinite_cores
+    }
+
     pub fn movement_toggles(&self) -> [Option<bool>; 7] {
         [
             Some(self.fast_run),
@@ -499,10 +574,6 @@ impl Trainer {
 
     pub fn relationship_locked(&self) -> bool {
         self.relationship_lock.is_some()
-    }
-
-    pub fn infinite_breath(&self) -> bool {
-        self.infinite_breath
     }
 
     fn update_karma_locks(&mut self, profiles: &[karma::Profile]) {
@@ -681,6 +752,57 @@ impl Trainer {
         let natives = host.natives();
         let note = match action {
             Heal => return native_actions::heal_and_refill(natives, player),
+            ClearFatigue | FreshFace => {
+                let fresh_face = matches!(action, FreshFace);
+                stock_stats::clear_fatigue(host, natives, player, fresh_face)?;
+                if fresh_face {
+                    native_actions::clean_player(natives, player);
+                    "Fresh Face applied"
+                } else {
+                    "Fatigue cleared"
+                }
+            }
+            DisableHunger => {
+                if self.disable_hunger {
+                    self.disable_hunger = false;
+                    "Disable hunger and tiredness off"
+                } else {
+                    stock_stats::disable_hunger_tiredness(host, natives, player)?;
+                    self.disable_hunger = true;
+                    "Disable hunger and tiredness on"
+                }
+            }
+            InfiniteCores => {
+                if self.infinite_cores {
+                    self.infinite_cores = false;
+                    "Infinite Cores off"
+                } else {
+                    stock_stats::replenish_all_cores(host, natives, player)?;
+                    self.infinite_cores = true;
+                    "Infinite Cores on"
+                }
+            }
+            RefillAllCores => {
+                stock_stats::replenish_all_cores(host, natives, player)?;
+                "All cores refilled"
+            }
+            StealNearestCar => {
+                crate::vehicle_ops::steal_nearest_car(host, natives, player)?;
+                "Stole nearest vehicle"
+            }
+            SetLicensePlate(plate) => {
+                crate::vehicle_ops::set_plate_text(host, player, plate)?
+            }
+            SaveCurrentVehicle(name) => {
+                let name = std::str::from_utf8(&name)
+                    .unwrap_or("")
+                    .trim_end_matches('\0')
+                    .trim();
+                let saved =
+                    crate::vehicle_ops::save_current_vehicle(host, natives, player, name)?;
+                self.notice = Some(saved);
+                "Vehicle preset saved"
+            }
             RefillStamina => {
                 if !native_actions::refill_stamina(natives, player) {
                     return Err("Stamina refill unavailable");
@@ -717,7 +839,7 @@ impl Trainer {
                 self.fast_run = !self.fast_run;
                 self.reset_run_controller();
                 if self.fast_run {
-                    self.refresh_move(natives, player, 0.0);
+                    self.refresh_run(natives, player, 0.0);
                     "Fast run on"
                 } else {
                     self.clear_move_override(natives, player);
@@ -726,12 +848,9 @@ impl Trainer {
             }
             FastSwim => {
                 self.fast_swim = !self.fast_swim;
-                self.reset_run_controller();
                 if self.fast_swim {
-                    self.refresh_move(natives, player, 0.0);
-                    "Fast swim on"
+                    "Fast swim on: hold Shift + W or stick forward + A"
                 } else {
-                    self.clear_move_override(natives, player);
                     "Fast swim off"
                 }
             }
@@ -816,19 +935,7 @@ impl Trainer {
                     "No slow-mo cams off"
                 }
             }
-            InfiniteBreath => {
-                self.infinite_breath = !self.infinite_breath;
-                if !native_actions::set_infinite_breath(natives, player, self.infinite_breath) {
-                    self.infinite_breath = !self.infinite_breath;
-                    return Err("The game refused to change infinite breath");
-                }
-                if self.infinite_breath {
-                    "Infinite breath on"
-                } else {
-                    "Infinite breath off"
-                }
-            }
-            NeverDrown => {
+            UnlimitedBreath => {
                 let water = native_actions::DROWNS_IN_WATER;
                 let sinking = native_actions::DROWNS_IN_SINKING_VEHICLE;
                 let currently_drowns = native_actions::ped_flag(natives, player, water)
@@ -841,9 +948,9 @@ impl Trainer {
                     return Err("The game refused to change drowning");
                 }
                 if currently_drowns {
-                    "Never Drown on"
+                    "Unlimited Breath on"
                 } else {
-                    "Never Drown off"
+                    "Unlimited Breath off"
                 }
             }
             UseScenario => {
@@ -917,27 +1024,20 @@ impl Trainer {
                     "Never wanted off"
                 }
             }
-            Repair | Clean | EngineOn | EngineOff => {
+            RepairAndClean => {
                 let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
-                match action {
-                    Repair => {
-                        vehicle.repair();
-                        "Vehicle repaired"
-                    }
-                    Clean => {
-                        vehicle.set_dirt(0.0);
-                        "Vehicle cleaned"
-                    }
-                    EngineOn | EngineOff => {
-                        let on = matches!(action, EngineOn);
-                        vehicle.set_engine_on(on);
-                        if on {
-                            "Engine started"
-                        } else {
-                            "Engine stopped"
-                        }
-                    }
-                    _ => unreachable!(),
+                vehicle.repair();
+                vehicle.set_dirt(0.0);
+                "Vehicle repaired and cleaned"
+            }
+            EngineOn | EngineOff => {
+                let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
+                let on = matches!(action, EngineOn);
+                vehicle.set_engine_on(on);
+                if on {
+                    "Engine started"
+                } else {
+                    "Engine stopped"
                 }
             }
             LockDoors => {
@@ -1024,43 +1124,29 @@ impl Trainer {
                 "Attribute ranks reset"
             }
             RefreshCash => {
-                let message = if let Ok(balances) = cash::balances(host) {
-                    format!(
-                        "Pocket ${} | BuckMe ${} | Stash ${}",
-                        balances.pocket, balances.buckme, balances.stash
-                    )
+                let (pocket, buckme) = if let Ok(balances) = cash::balances(host) {
+                    (balances.pocket, balances.buckme)
                 } else {
-                    stock_stats::format_cash(&stock_stats::cash(natives, player)?)
+                    let balances = stock_stats::cash(natives, player)?;
+                    (balances.pocket, balances.buckme)
                 };
-                self.notice = Some(message);
-                "Cash and BuckMe refreshed"
+                self.notice = Some(format!("Pocket ${pocket} | BuckMe ${buckme}"));
+                "Balances refreshed"
             }
             AddPocket(amount) => {
-                let paid = cash::add_wallet(host, amount)?;
-                self.notice = Some(format!("Pocket cash payment submitted: ${paid}"));
-                "Pocket cash payment submitted"
+                return self.edit_cash(host, Bucket::Wallet, cash::Edit::Add(amount));
             }
             RemovePocket(amount) => {
-                cash::remove(host, Bucket::Wallet, amount)?;
-                "Pocket cash removed"
+                return self.edit_cash(host, Bucket::Wallet, cash::Edit::Remove(amount));
             }
-            ZeroPocket => {
-                cash::zero(host, Bucket::Wallet)?;
-                "Pocket cash zeroed"
-            }
+            ZeroPocket => return self.edit_cash(host, Bucket::Wallet, cash::Edit::Zero),
             AddBuckMe(amount) => {
-                let paid = cash::add_bank(host, amount)?;
-                self.notice = Some(format!("BuckMe deposit submitted: ${paid}"));
-                "BuckMe deposit submitted"
+                return self.edit_cash(host, Bucket::Bank, cash::Edit::Add(amount));
             }
             RemoveBuckMe(amount) => {
-                cash::remove(host, Bucket::Bank, amount)?;
-                "BuckMe reduced"
+                return self.edit_cash(host, Bucket::Bank, cash::Edit::Remove(amount));
             }
-            ZeroBuckMe => {
-                cash::zero(host, Bucket::Bank)?;
-                "BuckMe zeroed"
-            }
+            ZeroBuckMe => return self.edit_cash(host, Bucket::Bank, cash::Edit::Zero),
             ReadRelationship => {
                 let points = relationship::read(host, natives)?;
                 self.notice = Some(format!("Relationship {points}"));
@@ -1175,19 +1261,25 @@ impl Trainer {
                 "Location saved for this session"
             }
             Waypoint | ReturnToLocation | Travel(_) => {
-                let (at, heading) = match action {
-                    Waypoint => (game.waypoint().ok_or("Set a waypoint first")?, None),
-                    Travel(at) => (at, None),
+                let (at, heading, exact) = match action {
+                    // A map waypoint's Z is not the ground height. Resolve ground from the
+                    // destination's streamed collision even when the waypoint Z is nonzero.
+                    Waypoint => (game.waypoint().ok_or("Set a waypoint first")?, None, false),
+                    // Landmarks and map pins use z=0 and resolve ground; saved locations and
+                    // skydive landmarks carry an explicit height and keep it.
+                    Travel(at) => (at, None, at.z > 1.5),
                     _ => {
                         let (at, heading) = self.location.ok_or("Save a location first")?;
-                        (at, Some(heading))
+                        let exact = at.z > 1.5;
+                        (at, Some(heading), exact)
                     }
                 };
                 if self.travel.is_some() {
                     return Err("Wait for the current teleport to finish");
                 }
-                self.travel = travel::Travel::begin(natives, game, player, at, heading)?
-                    .map(|travel| (source, travel));
+                self.travel =
+                    travel::Travel::begin(natives, game, player, at, heading, exact)?
+                        .map(|travel| (source, travel));
                 if self.travel.is_some() {
                     "Loading distant destination..."
                 } else {

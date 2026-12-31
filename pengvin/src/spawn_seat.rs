@@ -11,7 +11,7 @@ const COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
 const SEAT_COUNT: u64 = 0x00C5_E83C_65A8_78C9;
 const DRIVER: u64 = 0x8F49_AC99_44BF_22DD;
 const SEAT: u64 = 0x61E3_F9C2_08A4_F29D;
-const HANDLE_CODE: [u8; 35] = [
+pub(crate) const HANDLE_CODE: [u8; 35] = [
     0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x57, 0xC0, 0x48, 0x89, 0xD6,
     0x48, 0x89, 0xCF, 0xC5, 0xF8, 0x29, 0x44, 0x24, 0x20, 0x41, 0x83, 0xF8, 0x02, 0x74, 0x20, 0x41,
     0x83, 0xF8, 0x01,
@@ -77,12 +77,161 @@ fn model_has_seats(natives: Natives, model: u64) -> bool {
     unsafe { natives.call::<1>(SEAT_COUNT, &[model]) }.is_some_and(|[count]| count as i32 > 0)
 }
 
+fn entity_model(memory: Memory, entity: usize) -> Option<u64> {
+    let archetype = pointer(memory, entity.checked_add(0x20)?)?;
+    bytes(memory, archetype.checked_add(0x60)?).map(u64::from_le_bytes)
+}
+
 fn driver_empty(natives: Natives, [a, b]: [u64; 2]) -> bool {
     // SAFETY: GET_PED_IN_VEHICLE_SEAT takes the vehicle cells and driver seat index.
     matches!(
         unsafe { natives.call::<2>(DRIVER, &[a, b, u64::from(u32::MAX)]) },
         Some([0, 0])
     )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NearbyVehicle {
+    pub cells: [u64; 2],
+    pub entity: usize,
+    pub position: Vec3,
+    slot: LiveSlot,
+}
+
+impl NearbyVehicle {
+    pub(crate) fn has_seats(self, host: Host) -> bool {
+        self.slot.is_current(host.memory())
+            && entity_model(host.memory(), self.entity)
+                .is_some_and(|model| model_has_seats(host.natives(), model))
+            && self.slot.is_current(host.memory())
+    }
+
+    pub(crate) fn is_current(self, host: Host) -> bool {
+        exists(host.natives(), self.cells) == Some(true) && self.slot.is_current(host.memory())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LiveSlot {
+    address: usize,
+    flag: u32,
+    entity: usize,
+}
+
+impl LiveSlot {
+    fn is_current(self, memory: Memory) -> bool {
+        bytes(memory, self.address).map(u32::from_le_bytes) == Some(self.flag)
+    }
+
+    fn cells(self, memory: Memory, handle_fn: usize) -> Option<[u64; 2]> {
+        if bytes::<1>(memory, self.entity.checked_add(0x30)?)? != [2]
+            || !self.is_current(memory)
+        {
+            return None;
+        }
+        let mut guid = VehicleRef([0; 2]);
+        // SAFETY: the checked title pool entity and aligned output cells.
+        unsafe {
+            memory.call_win64(handle_fn, &[self.entity as u64, guid.0.as_mut_ptr() as u64, 2])
+        }
+        .ok()?;
+        (guid.0[0] != 0 && self.is_current(memory)).then_some(guid.0)
+    }
+}
+
+fn occupied_slots(memory: Memory, pool: Pool) -> impl Iterator<Item = LiveSlot> {
+    let mut flags = vec![0; pool.capacity * 4];
+    let bulk_read = memory.read(pool.slots, &mut flags);
+    (0..pool.capacity).filter_map(move |index| {
+        let offset = index * 4;
+        let address = pool.slots.checked_add(offset)?;
+        let flag = if bulk_read {
+            u32::from_le_bytes(flags[offset..offset + 4].try_into().unwrap())
+        } else {
+            u32::from_le_bytes(bytes(memory, address)?)
+        };
+        if flag & MASK != MASK {
+            return None;
+        }
+        Some(LiveSlot {
+            address,
+            flag,
+            entity: pool.storage.checked_add(index * 0x100)?,
+        })
+    })
+}
+
+/// Returns live vehicles in the title's vehicle pool within `max_distance` of `center`.
+pub(crate) fn nearby_vehicles(
+    host: Host,
+    center: Vec3,
+    max_distance: f32,
+    exclude: &[[u64; 2]],
+) -> Vec<NearbyVehicle> {
+    if !center.x.is_finite()
+        || !center.y.is_finite()
+        || !center.z.is_finite()
+        || !max_distance.is_finite()
+        || max_distance <= 0.0
+    {
+        return Vec::new();
+    }
+    let Some(pool) = pool(host) else {
+        return Vec::new();
+    };
+    let memory = host.memory();
+    let natives = host.natives();
+    let Some(handle_fn) = host.title_base().checked_add(HANDLE_RVA) else {
+        return Vec::new();
+    };
+    if bytes(memory, handle_fn).as_ref() != Some(&HANDLE_CODE) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for slot in occupied_slots(memory, pool) {
+        let Some(cells) = slot.cells(memory, handle_fn) else {
+            continue;
+        };
+        if exclude.contains(&cells) || exists(natives, cells) != Some(true) {
+            continue;
+        }
+        // SAFETY: the newly resolved live vehicle cells plus the coords flag.
+        let Some([xy, z]) = (unsafe { natives.call::<2>(COORDS, &[cells[0], cells[1], 1]) })
+        else {
+            continue;
+        };
+        let position = Vec3::new(
+            f32::from_bits(xy as u32),
+            f32::from_bits((xy >> 32) as u32),
+            f32::from_bits(z as u32),
+        );
+        let distance = position.distance(center);
+        if distance.is_finite() && distance <= max_distance {
+            found.push((
+                distance,
+                NearbyVehicle {
+                    cells,
+                    entity: slot.entity,
+                    position,
+                    slot,
+                },
+            ));
+        }
+    }
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, vehicle)| vehicle).collect()
+}
+
+pub(crate) fn vehicle_entity_for_cells(host: Host, cells: [u64; 2]) -> Option<usize> {
+    let pool = pool(host)?;
+    let memory = host.memory();
+    let handle_fn = host.title_base().checked_add(HANDLE_RVA)?;
+    if bytes(memory, handle_fn).as_ref() != Some(&HANDLE_CODE) {
+        return None;
+    }
+    occupied_slots(memory, pool)
+        .find(|slot| slot.cells(memory, handle_fn) == Some(cells))
+        .map(|slot| slot.entity)
 }
 
 pub struct Snapshot {
@@ -183,18 +332,7 @@ impl Snapshot {
             if kind[0] != 2 {
                 continue;
             }
-            let Some(archetype) = entity
-                .checked_add(0x20)
-                .and_then(|addr| pointer(memory, addr))
-            else {
-                continue;
-            };
-            if archetype
-                .checked_add(0x60)
-                .and_then(|addr| bytes(memory, addr))
-                .map(u64::from_le_bytes)
-                != Some(self.model)
-            {
+            if entity_model(memory, entity) != Some(self.model) {
                 continue;
             }
             let Some(slot_addr) = pool.slots.checked_add(index * 4) else {

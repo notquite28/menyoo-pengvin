@@ -230,12 +230,6 @@ pub fn set_wanted(natives: Natives, player: Player, level: u8) -> bool {
     level <= 6 && unsafe { natives.call_void(0x88C9_7E5E_37D8_2C5F, &[a, b, level.into()]) }
 }
 
-pub fn set_infinite_breath(natives: Natives, player: Player, enabled: bool) -> bool {
-    let [a, b] = player.cells();
-    // SAFETY: GTA VI PLAYER::_PLAYER_SET_INFINITE_BREATH takes the local ped handle and BOOL.
-    unsafe { natives.call_void(0xF646_A451_0EBC_893F, &[a, b, enabled.into()]) }
-}
-
 pub fn invisible(natives: Natives, player: Player) -> Option<bool> {
     // SAFETY: IS_ENTITY_VISIBLE takes the live player's two reference cells.
     unsafe { natives.call::<1>(0x805B_FB35_0036_9134, &player.cells()) }
@@ -266,6 +260,19 @@ pub fn forward_vector(natives: Natives, player: Player) -> Option<Vec3> {
     let y = f32::from_bits((xy >> 32) as u32);
     let z = f32::from_bits(z as u32);
     (x.is_finite() && y.is_finite() && z.is_finite()).then_some(Vec3::new(x, y, z))
+}
+
+pub(crate) fn camera_forward(natives: Natives) -> Option<Vec3> {
+    // GET_GAMEPLAY_CAM_ROT takes a rotation order and returns radians on 1.0.2.1.
+    let [xy, z] = unsafe { natives.call::<2>(0xA7D6_A859_FDAD_2D4A, &[2]) }?;
+    let pitch = f32::from_bits(xy as u32);
+    let yaw = f32::from_bits(z as u32);
+    if !pitch.is_finite() || !yaw.is_finite() {
+        return None;
+    }
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    Some(Vec3::new(-sin_yaw * cos_pitch, cos_yaw * cos_pitch, sin_pitch))
 }
 
 pub fn query_bool(natives: Natives, player: Player, native: u64) -> Option<bool> {
@@ -529,7 +536,7 @@ const TRACKERS: [u64; 5] = [
     0x2147_F71C,
 ];
 
-fn tracker(natives: Natives, [a, b]: [u64; 2]) -> Result<Option<u64>, &'static str> {
+pub(crate) fn tracker(natives: Natives, [a, b]: [u64; 2]) -> Result<Option<u64>, &'static str> {
     // SAFETY: script-thread caller, two cells for the live vehicle followed by the slot hash.
     let [item] = unsafe { natives.call::<1>(READ_PART, &[a, b, TRACKER_SLOT]) }
         .ok_or("Tracker slot unavailable")?;
