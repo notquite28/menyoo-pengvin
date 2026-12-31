@@ -8,6 +8,7 @@ const HANDLE_RVA: usize = 0x002A_6520;
 const MASK: u32 = 0x1FFFF;
 const EXISTS: u64 = 0xD1F0_E988_2BD4_2914;
 const COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+const SEAT_COUNT: u64 = 0x00C5_E83C_65A8_78C9;
 const DRIVER: u64 = 0x8F49_AC99_44BF_22DD;
 const SEAT: u64 = 0x61E3_F9C2_08A4_F29D;
 const HANDLE_CODE: [u8; 35] = [
@@ -32,6 +33,7 @@ pub struct TrackedSpawn {
     slot_addr: usize,
     slot: u32,
     guid: [u64; 2],
+    model: u64,
 }
 
 impl TrackedSpawn {
@@ -48,16 +50,17 @@ impl TrackedSpawn {
         if !player.is_on_foot() || player.is_swimming() {
             return Err("Spawned; player no longer available for seating");
         }
-        if !self.same_slot(host) || !driver_empty(host.natives(), self.guid) {
+        let natives = host.natives();
+        if !self.same_slot(host)
+            || !model_has_seats(natives, self.model)
+            || !driver_empty(natives, self.guid)
+        {
             return Err("Spawned; driver seat not available");
         }
         let [a, b] = player.cells();
         let [c, d] = self.guid;
         // SAFETY: the stock route::seat uses the two live handles and signed seat index.
-        if !unsafe {
-            host.natives()
-                .call_void(SEAT, &[a, b, c, d, u64::from(u32::MAX)])
-        } {
+        if !unsafe { natives.call_void(SEAT, &[a, b, c, d, u64::from(u32::MAX)]) } {
             return Err("Spawned; the game refused the seat request");
         }
         Ok(())
@@ -67,6 +70,11 @@ impl TrackedSpawn {
 fn exists(natives: Natives, guid: [u64; 2]) -> Option<bool> {
     // SAFETY: DOES_ENTITY_EXIST takes the two reference cells.
     unsafe { natives.call::<1>(EXISTS, &guid) }.map(|[yes]| yes as u8 != 0)
+}
+
+fn model_has_seats(natives: Natives, model: u64) -> bool {
+    // SAFETY: GET_VEHICLE_MODEL_NUMBER_OF_SEATS takes the full model key and returns an i32.
+    unsafe { natives.call::<1>(SEAT_COUNT, &[model]) }.is_some_and(|[count]| count as i32 > 0)
 }
 
 fn driver_empty(natives: Natives, [a, b]: [u64; 2]) -> bool {
@@ -235,6 +243,7 @@ impl Snapshot {
                     slot_addr,
                     slot,
                     guid: guid.0,
+                    model: self.model,
                 },
             )?;
         }
@@ -253,6 +262,17 @@ fn unique_candidate<T>(found: &mut Option<T>, candidate: T) -> Result<(), &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seatless_models_fail_the_native_seat_check() {
+        let title = pengvin_test::Title::start_with(|_| Ok(()));
+        let model = 0x8121_59B6_3354_BDF5;
+        title.answer("0x00C5E83C65A878C9", move |args| {
+            assert_eq!(args, [model]);
+            [0]
+        });
+        assert!(!title.run(|| model_has_seats(title.host().natives(), model)));
+    }
 
     #[test]
     fn ignores_existing_and_freed_slots() {

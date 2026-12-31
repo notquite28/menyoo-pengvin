@@ -13,7 +13,7 @@ const MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone)]
 pub enum Step {
-    Notify(String),
+    Notify(Arc<str>),
     Wait(u64),
     Action(Action),
 }
@@ -110,11 +110,19 @@ fn parse(name: String, source: &str) -> Result<Macro, String> {
         }
         let step = match command.as_str() {
             "notify" if !rest.is_empty() => {
+                let formatted;
                 let message = match rest.split_once('|') {
-                    Some((title, body)) => format!("{}: {}", title.trim(), body.trim()),
-                    None => rest.to_owned(),
+                    Some((title, body)) => {
+                        formatted = format!("{}: {}", title.trim(), body.trim());
+                        formatted.as_str()
+                    }
+                    None => rest,
                 };
-                Step::Notify(message.chars().take(240).collect())
+                let end = message
+                    .char_indices()
+                    .nth(240)
+                    .map_or(message.len(), |(i, _)| i);
+                Step::Notify(Arc::from(&message[..end]))
             }
             "wait" | "sleep" => Step::Wait(
                 args.parse::<u64>()
@@ -268,6 +276,27 @@ mod tests {
             Poll::Action(Action::SetTime(18, 30, 0))
         ));
         assert!(matches!(runner.tick(0.0), Poll::Done));
+    }
+
+    #[test]
+    fn repeat_notification_limit_preserves_text_and_order() {
+        let long = "é".repeat(241);
+        let mut source =
+            format!("repeat 64\nrepeat 32\nnotify {long}\nnotify Title | final\nend\nend");
+        let program = parse("Limit".into(), &source).unwrap();
+        let mut runner = Runner::new(&program);
+        let truncated = "é".repeat(240);
+        for _ in 0..2_048 {
+            assert!(matches!(runner.tick(0.0), Poll::Notify(text) if text == truncated));
+            assert!(matches!(runner.tick(0.0), Poll::Notify("Title: final")));
+        }
+        assert!(matches!(runner.tick(0.0), Poll::Done));
+
+        source.push_str("\nnotify extra");
+        let Err(error) = parse("Over limit".into(), &source) else {
+            panic!("accepted a 4,097th step");
+        };
+        assert!(error.contains("script is too long"));
     }
 
     #[test]

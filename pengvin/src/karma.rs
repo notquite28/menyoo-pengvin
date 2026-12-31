@@ -1,5 +1,4 @@
 use pengvin_kit::pengvin_mod::hooks::Natives;
-use pengvin_kit::prelude::{Character, Player};
 
 // GTA VI 1.0.2.1 temperament natives and keys, verified by Kerosene/VISE.
 const KEY_JASON: u32 = 0x257E_5BAC;
@@ -10,8 +9,25 @@ const GET_LEVEL: u64 = 0x6FD0_83FF_CF8D_1155;
 const GET_CONDITION: u64 = 0x8E7E_5529_D775_CC9F;
 const SET_CONDITION: u64 = 0xB99B_A0E3_611E_FFBB;
 pub const IRREDEEMABLE: i32 = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Jason,
+    Lucia,
+    Both,
+}
+
+impl Target {
+    pub fn keys(self) -> &'static [u32] {
+        match self {
+            Self::Jason => &[KEY_JASON],
+            Self::Lucia => &[KEY_LUCIA],
+            Self::Both => &[KEY_JASON, KEY_LUCIA],
+        }
+    }
+}
 pub const TIERS: [(&str, f32); 4] = [
-    ("Professional", 0.0),
+    ("Professional", 10.0),
     ("Hardened", -26.0),
     ("Violent", -56.0),
     ("Psycho", -85.0),
@@ -30,14 +46,6 @@ pub struct Lock {
     pub key: u32,
     pub score: f32,
     pub condition: i32,
-}
-
-pub fn current_key(player: Player) -> Result<u32, &'static str> {
-    match player.character() {
-        Some(Character::Jason) => Ok(KEY_JASON),
-        Some(Character::Lucia) => Ok(KEY_LUCIA),
-        None => Err("Current protagonist is unavailable"),
-    }
 }
 
 pub fn read_key(natives: Natives, key: u32) -> Result<Profile, &'static str> {
@@ -59,8 +67,29 @@ pub fn read_key(natives: Natives, key: u32) -> Result<Profile, &'static str> {
     })
 }
 
-pub fn read(natives: Natives, player: Player) -> Result<Profile, &'static str> {
-    read_key(natives, current_key(player)?)
+pub fn read_target(natives: Natives, target: Target) -> Result<Vec<Profile>, &'static str> {
+    target
+        .keys()
+        .iter()
+        .map(|&key| read_key(natives, key))
+        .collect()
+}
+
+pub fn describe_target(target: Target, profiles: &[Profile]) -> String {
+    profiles
+        .iter()
+        .zip(target.keys())
+        .map(|(profile, key)| format!("{}: {}", key_label(*key), describe(profile)))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn key_label(key: u32) -> &'static str {
+    match key {
+        KEY_JASON => "Jason",
+        KEY_LUCIA => "Lucia",
+        _ => "Protagonist",
+    }
 }
 
 pub fn label(profile: &Profile) -> &'static str {
@@ -117,22 +146,50 @@ pub fn apply(
     Ok(after)
 }
 
-pub fn set_tier(natives: Natives, player: Player, tier: i32) -> Result<Profile, &'static str> {
-    let key = current_key(player)?;
-    if tier == 4 {
-        let current = read_key(natives, key)?;
-        return apply(natives, key, current.score, IRREDEEMABLE);
+pub fn set_tier_target(
+    natives: Natives,
+    target: Target,
+    tier: i32,
+) -> Result<Vec<Profile>, &'static str> {
+    let mut profiles = Vec::with_capacity(target.keys().len());
+    for &key in target.keys() {
+        if tier == 4 {
+            let current = read_key(natives, key)?;
+            profiles.push(apply(natives, key, current.score, IRREDEEMABLE)?);
+        } else {
+            let (_, score) = TIERS
+                .get(tier.max(0) as usize)
+                .copied()
+                .ok_or("Unknown criminal-profile tier")?;
+            profiles.push(apply(natives, key, score, 0)?);
+        }
     }
-    let (_, score) = TIERS
-        .get(tier.max(0) as usize)
-        .copied()
-        .ok_or("Unknown criminal-profile tier")?;
-    apply(natives, key, score, 0)
+    Ok(profiles)
 }
 
-pub fn clear_irredeemable(natives: Natives, player: Player) -> Result<Profile, &'static str> {
-    let key = current_key(player)?;
-    apply(natives, key, 0.0, 0)
+pub fn set_score_target(
+    natives: Natives,
+    target: Target,
+    score: f32,
+) -> Result<Vec<Profile>, &'static str> {
+    let score = if score.is_finite() {
+        score.clamp(-100.0, 10.0)
+    } else {
+        return Err("Karma target is out of range");
+    };
+    target
+        .keys()
+        .iter()
+        .map(|&key| apply(natives, key, score, 0))
+        .collect()
+}
+
+pub fn clear_target(natives: Natives, target: Target) -> Result<Vec<Profile>, &'static str> {
+    target
+        .keys()
+        .iter()
+        .map(|&key| apply(natives, key, 10.0, 0))
+        .collect()
 }
 
 pub fn lock(profile: Profile) -> Lock {

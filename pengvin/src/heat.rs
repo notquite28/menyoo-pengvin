@@ -7,6 +7,9 @@ const TITLE_TIMESTAMP: u32 = 1_794_606_036;
 const PLAYER_OBJECT: usize = 0x0526_E340;
 const HEAT_COMPONENT: usize = 0x00C7_FF90;
 const CLEAR_HEAT: usize = 0x02AE_D210;
+// Menyoo DX12 v4.3.2's installed RVA table, matched to the 1.0.2.1 Scarlett image.
+const CLEAR_GLOBAL_BOUNTY: usize = 0x02AF_50A0;
+const CLEAR_GLOBAL_BOUNTY_CODE: &str = "41 57 41 56 41 55 41 54 56 57 55 53 48 83 EC 28 4C 8B 25 D1 61 EB 06 48 89 CE 88 54 24 27 41 8B 7C 24 0C 85 FF 74 29";
 const PLAYER_OBJECT_CODE: &str = "56 48 83 EC 20 E8 ? ? ? ? 48 85 C0 74 1E 48 89 C6 48 8B 00 BA 59 16 82 94 48 89 F1 FF 50 08 84 C0 74 09 48 89 F0";
 const HEAT_COMPONENT_CODE: &str = "B8 11 05 00 00 48 8D 15 ? ? ? ? C4 E2 78 F7 C1 4C 69 C0 38 02 00 00 41 8B 44 10 14 85 C0 74 2E 4C 01 C2 44 0F B6 42 6D 41 81 F8 FF 00 00 00";
 const CLEAR_HEAT_CODE: &str = "48 83 EC 38 41 8B 81 D0 00 00 00 41 C7 81 D0 00 00 00 00 00 00 00 C6 44 24 28 00 89 44 24 20 E8 ? ? ? ? 90 48 83 C4 38 C3";
@@ -127,7 +130,7 @@ impl<F: Fn(u64, &mut [u8]) -> bool> Reader<F> {
 }
 
 /// Menyoo's additional one-shot cleanup. Keep paint and tracked ownership intact.
-pub fn clean_crime_traces(host: Host, player: Player) {
+fn clean_crime_traces(host: Host, player: Player) {
     let natives = host.natives();
     let [a, b] = player.cells();
     // SAFETY: live ped reference, documented script config flag and BOOL.
@@ -212,13 +215,19 @@ pub fn clean_crime_traces(host: Host, player: Player) {
     }
 }
 
-pub fn require_supported_title(host: Host) -> Result<(), &'static str> {
+fn require_supported_title(host: Host) -> Result<(), &'static str> {
     (host.title_timestamp() == TITLE_TIMESTAMP && host.natives().on_script_thread())
         .then_some(())
         .ok_or(INCOMPATIBLE)
 }
 
-pub fn wipe(host: Host, player: Player) -> Result<&'static str, &'static str> {
+pub fn wipe(host: Host, player: Player) -> Result<(), &'static str> {
+    clear_pursuit_and_records(host, player)?;
+    clean_crime_traces(host, player);
+    Ok(())
+}
+
+fn clear_pursuit_and_records(host: Host, player: Player) -> Result<(), &'static str> {
     require_supported_title(host)?;
     let image_len = host.title_image_size() as usize;
     let memory = host.memory();
@@ -244,6 +253,8 @@ pub fn wipe(host: Host, player: Player) -> Result<&'static str, &'static str> {
     let resolve_player = checked_code(PLAYER_OBJECT, PLAYER_OBJECT_CODE).ok_or(INCOMPATIBLE)?;
     let get_component = checked_code(HEAT_COMPONENT, HEAT_COMPONENT_CODE).ok_or(INCOMPATIBLE)?;
     let clear = checked_code(CLEAR_HEAT, CLEAR_HEAT_CODE).ok_or(INCOMPATIBLE)?;
+    let clear_bounty =
+        checked_code(CLEAR_GLOBAL_BOUNTY, CLEAR_GLOBAL_BOUNTY_CODE).ok_or(INCOMPATIBLE)?;
     #[repr(align(16))]
     struct Reference([u64; 2]);
     let reference = Reference(player.cells());
@@ -256,6 +267,17 @@ pub fn wipe(host: Host, player: Player) -> Result<&'static str, &'static str> {
     if id == 0 {
         return Err(RECORD_UNAVAILABLE);
     }
+
+    // 1.0.2.1's SET_PLAYER_WANTED_LEVEL reaches the forced clear branch at level 0.
+    // VISE's law audit traces the script wrapper into SetWantedLevel_Core at 0x02367480.
+    if !crate::native_actions::set_wanted(host.natives(), player, 0) {
+        return Err("The game refused the forced wanted reset");
+    }
+    // SAFETY: the exact title code and script thread were checked above. Windows
+    // Menyoo calls this routine with region_hash = 0 and flag = 0 for the global wipe.
+    unsafe { memory.call_win64(clear_bounty, &[0, 0]) }
+        .map_err(|_| "Wanted reset requested; global bounty reset failed")?;
+
     // SAFETY: verified typed component getter takes the live player's u32 entity ID.
     let component = unsafe { memory.call_win64(get_component, &[u64::from(id)]) }
         .map_err(|_| RECORD_UNAVAILABLE)?;
@@ -280,7 +302,7 @@ pub fn wipe(host: Host, player: Player) -> Result<&'static str, &'static str> {
         cleared = true;
     }
     if !cleared {
-        return Ok("No active player heat");
+        return Ok(());
     }
     // SAFETY: same verified getter and live player ID. Resolve again because the clear can
     // remove records and change the map rather than just updating the old entries.
@@ -295,7 +317,7 @@ pub fn wipe(host: Host, player: Player) -> Result<&'static str, &'static str> {
     if remaining.iter().any(Option::is_some) {
         return Err("Heat remains after the wipe");
     }
-    Ok("Player heat cleared")
+    Ok(())
 }
 
 #[cfg(test)]
@@ -303,10 +325,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wipe_heat_cleans_traces_when_only_the_final_read_succeeds() {
+    fn wipe_heat_is_a_single_pass_and_new_crime_can_restore_stars() {
         use crate::Menyoo;
         use pengvin_kit::prelude::{VK_F7, VK_RETURN, VK_UP};
-        use pengvin_test::Title;
+        use pengvin_test::{PLAYER, Title};
         use std::cell::Cell;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -316,17 +338,21 @@ mod tests {
         const COMPONENT: usize = 0x9000;
         thread_local! {
             static HEAT_READABLE: Cell<bool> = const { Cell::new(false) };
+            static BOUNTY_MATCHES: Cell<bool> = const { Cell::new(true) };
+            static BOUNTY_REFUSES: Cell<bool> = const { Cell::new(false) };
+            static BOUNTY_CALLS: Cell<usize> = const { Cell::new(0) };
         }
 
         unsafe extern "C" fn read(address: usize, out: *mut u8, len: usize) -> bool {
             // SAFETY: the fixture receives the SDK's writable buffer of length `len`.
             let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
             match address.checked_sub(BASE) {
-                Some(PLAYER_OBJECT | HEAT_COMPONENT | CLEAR_HEAT) => {
+                Some(PLAYER_OBJECT | HEAT_COMPONENT | CLEAR_HEAT | CLEAR_GLOBAL_BOUNTY) => {
                     let code = match address - BASE {
                         PLAYER_OBJECT => PLAYER_OBJECT_CODE,
                         HEAT_COMPONENT => HEAT_COMPONENT_CODE,
-                        _ => CLEAR_HEAT_CODE,
+                        CLEAR_HEAT => CLEAR_HEAT_CODE,
+                        _ => CLEAR_GLOBAL_BOUNTY_CODE,
                     };
                     let parts = code.split_ascii_whitespace();
                     if parts.clone().count() != len {
@@ -334,6 +360,9 @@ mod tests {
                     }
                     for (dst, part) in out.iter_mut().zip(parts) {
                         *dst = u8::from_str_radix(part, 16).unwrap_or(0);
+                    }
+                    if address == BASE + CLEAR_GLOBAL_BOUNTY && !BOUNTY_MATCHES.get() {
+                        out[0] ^= 1;
                     }
                 }
                 _ if address == OBJECT + 0x9C && HEAT_READABLE.get() => {
@@ -347,14 +376,25 @@ mod tests {
 
         unsafe extern "C" fn call(
             address: usize,
-            _: *const u64,
-            _: usize,
+            args: *const u64,
+            len: usize,
             result: *mut u64,
             _: *mut u32,
         ) -> bool {
             let value = match address.checked_sub(BASE) {
                 Some(PLAYER_OBJECT) => OBJECT,
                 Some(HEAT_COMPONENT) => COMPONENT,
+                Some(CLEAR_GLOBAL_BOUNTY) => {
+                    // SAFETY: the host passes an array of `len` argument cells.
+                    if unsafe { std::slice::from_raw_parts(args, len) } != [0, 0] {
+                        return false;
+                    }
+                    BOUNTY_CALLS.set(BOUNTY_CALLS.get() + 1);
+                    if BOUNTY_REFUSES.get() {
+                        return false;
+                    }
+                    0
+                }
                 _ => return false,
             };
             // SAFETY: the SDK provides a writable result cell.
@@ -371,42 +411,77 @@ mod tests {
                 host.memory.call_win64 = call;
             })
             .start::<Menyoo>();
-        let cap = Arc::new(AtomicU64::new(4));
-        let get_cap = Arc::clone(&cap);
-        title.answer("0x1D4867B52FB3052E", move |_| [get_cap.load(Relaxed)]);
-        let set_cap = Arc::clone(&cap);
-        title.answer("0x11DC91E6D75B42D3", move |args| {
-            set_cap.store(args[0], Relaxed);
+        const SET_WANTED: &str = "0x88C97E5E37D82C5F";
+        const GET_WANTED: &str = "0xF6740262543ACD06";
+        let [a, b] = PLAYER;
+        let wanted = Arc::new(AtomicU64::new(3));
+        let read = Arc::clone(&wanted);
+        title.answer(GET_WANTED, move |_| [read.load(Relaxed)]);
+        let set = Arc::clone(&wanted);
+        title.answer(SET_WANTED, move |args| {
+            assert_eq!(args, [a, b, 0]);
+            set.store(args[2], Relaxed);
             []
         });
         title.answer("0x40BE3B9CE6EC01B3", |_| []);
         title.answer("0x5A5BA7E8701DD98A", |_| []);
         title.answer("0x8173B594DC070A03", |_| []);
         HEAT_READABLE.set(false);
-        title.world().player.wanted_level = 3;
         for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
-        title.wait(1100);
-        assert_eq!(cap.load(Relaxed), 4);
         assert!(title.draw().texts().contains(&RECORD_UNAVAILABLE));
         assert!(title.calls("0x5A5BA7E8701DD98A").is_empty());
+        assert!(title.calls(SET_WANTED).is_empty());
+        assert_eq!(BOUNTY_CALLS.get(), 0);
 
         HEAT_READABLE.set(true);
-        title.wait(1600);
-        assert_eq!(title.calls("0x5A5BA7E8701DD98A").len(), 1);
-        assert!(
-            title
-                .calls("0x40BE3B9CE6EC01B3")
-                .iter()
-                .any(|args| args[2..] == [5, 0])
-        );
+        BOUNTY_MATCHES.set(false);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&INCOMPATIBLE));
+        assert_eq!(wanted.load(Relaxed), 3);
+        assert!(title.calls(SET_WANTED).is_empty());
+        assert_eq!(BOUNTY_CALLS.get(), 0);
+
+        BOUNTY_MATCHES.set(true);
+        BOUNTY_REFUSES.set(true);
+        title.press(VK_RETURN);
         assert!(
             title
                 .draw()
                 .texts()
-                .contains(&"Pursuit and player heat cleared")
+                .contains(&"Wanted reset requested; global bounty reset failed")
         );
+        assert_eq!(BOUNTY_CALLS.get(), 1);
+        assert!(title.calls("0x5A5BA7E8701DD98A").is_empty());
+
+        BOUNTY_REFUSES.set(false);
+        wanted.store(3, Relaxed);
+        let before = BOUNTY_CALLS.get();
+        title.press(VK_RETURN);
+        assert_eq!(BOUNTY_CALLS.get(), before + 1);
+        assert_eq!(wanted.load(Relaxed), 0);
+        title.wait(300);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Pursuit, player heat and global bounty cleared")
+        );
+        assert_eq!(
+            title.calls("0x40BE3B9CE6EC01B3"),
+            [vec![a, b, 5, 0], vec![a, b, 97, 1]]
+        );
+        assert_eq!(title.calls("0x5A5BA7E8701DD98A"), [vec![a, b]]);
+
+        wanted.store(2, Relaxed);
+        title.frame();
+        title.wait(400);
+        assert_eq!(wanted.load(Relaxed), 2);
+        assert_eq!(BOUNTY_CALLS.get(), before + 1);
+        assert_eq!(title.calls(SET_WANTED), [vec![a, b, 0], vec![a, b, 0]]);
+        assert!(title.calls("0x11DC91E6D75B42D3").is_empty());
+        assert!(title.calls("0x3CDC5451252F7504").is_empty());
     }
 
     fn word(memory: &mut [u8], addr: usize, value: u32) {

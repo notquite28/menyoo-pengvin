@@ -1,13 +1,14 @@
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
 use pengvin_kit::pengvin_mod::hooks::Natives;
-use pengvin_kit::pengvin_mod::vehicles::{VEHICLES, Vehicle, VehicleCategory, vehicle_by_model};
+use pengvin_kit::pengvin_mod::vehicles::{VEHICLES, Vehicle, vehicle_by_model};
 use serde::Deserialize;
 
 pub struct Entry {
-    pub label: String,
+    pub label: Cow<'static, str>,
     pub vehicle: &'static Vehicle,
     pub options: VehicleOptions,
 }
@@ -22,7 +23,13 @@ pub struct VehicleOptions {
 }
 
 impl VehicleOptions {
-    pub fn apply(self, natives: Natives, [a, b]: [u64; 2]) -> bool {
+    pub fn has_settings(self, road: bool) -> bool {
+        self.dirt_level.is_some()
+            || self.invincible.is_some()
+            || (road && self.bulletproof_tires.is_some())
+    }
+
+    pub fn apply(self, natives: Natives, [a, b]: [u64; 2], road: bool) -> bool {
         // These 1.0.2.1 natives take the two live vehicle cells followed by a float or BOOL.
         let mut applied = true;
         if let Some(level) = self.dirt_level {
@@ -35,7 +42,7 @@ impl VehicleOptions {
             applied &=
                 unsafe { natives.call_void(0x3BD9_0347_5A3C_78C9, &[a, b, invincible.into()]) };
         }
-        if let Some(bulletproof) = self.bulletproof_tires {
+        if road && let Some(bulletproof) = self.bulletproof_tires {
             applied &= set_tires(natives, [a, b], bulletproof);
         }
         applied
@@ -62,12 +69,6 @@ struct SavedVehicle {
     options: VehicleOptions,
 }
 
-pub fn is_road_vehicle(vehicle: &Vehicle) -> bool {
-    !vehicle.is_aircraft()
-        && !vehicle.is_boat()
-        && vehicle.category != VehicleCategory::TrailersTrains
-}
-
 fn parse(bytes: &[u8]) -> Result<Entry, String> {
     let saved: SavedVehicle = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
     let hash = saved
@@ -80,14 +81,13 @@ fn parse(bytes: &[u8]) -> Result<Entry, String> {
     } else {
         vehicle_by_model(&saved.model_name).filter(|vehicle| vehicle.key == hash)
     }
-    .filter(|vehicle| is_road_vehicle(vehicle))
-    .ok_or("unknown, mismatched, or non-road vehicle model")?;
+    .ok_or("unknown or mismatched vehicle model")?;
     let name = saved.name.trim();
     if name.is_empty() || name.chars().any(char::is_control) {
         return Err("invalid preset name".into());
     }
     Ok(Entry {
-        label: format!("{name} [{}]", vehicle.name),
+        label: Cow::Owned(format!("{name} [{}]", vehicle.name)),
         vehicle,
         options: saved.options,
     })
@@ -143,6 +143,20 @@ mod tests {
     }
 
     #[test]
+    fn imports_presets_for_aircraft_boats_and_trailers() {
+        use pengvin_kit::pengvin_mod::vehicles::vehicle_by_model;
+
+        for model in ["buzzard", "dodo", "seashark", "traileradvert"] {
+            let vehicle = vehicle_by_model(model).unwrap();
+            let json = format!(
+                r#"{{"name":"Custom","model_name":"{model}","hash64":"0x{:016x}"}}"#,
+                vehicle.key
+            );
+            assert_eq!(parse(json.as_bytes()).unwrap().vehicle, vehicle);
+        }
+    }
+
+    #[test]
     fn preserves_explicit_false_and_keeps_omitted_fields_unset() {
         let item = parse(br#"{"name":"Night run","hash64":"0x4892be1f9e76de37","dirt_level":0.7,"bulletproof_tires":true,"disable_tracker":false}"#).unwrap();
         assert_eq!(item.options.dirt_level, Some(0.7));
@@ -164,7 +178,7 @@ mod tests {
         assert!(title.run(|| {
             let host = title.host();
             let vehicle = host.game().player().unwrap().vehicle().unwrap();
-            item.options.apply(host.natives(), vehicle.cells())
+            item.options.apply(host.natives(), vehicle.cells(), true)
         }));
         let world = title.world();
         let car = world.vehicle.as_ref().unwrap();

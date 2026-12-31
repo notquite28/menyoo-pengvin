@@ -6,34 +6,149 @@ mod locations;
 mod macros;
 mod native_actions;
 mod preset;
-mod pursuit;
 mod relationship;
+mod spawn_position;
 mod spawn_seat;
 mod stock_stats;
 mod travel;
 mod waypoints;
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gameplay::{Action, ActionSource, Trainer};
-use pengvin_kit::pengvin_mod::vehicles::VEHICLES;
+use pengvin_kit::pengvin_mod::vehicles::{VEHICLES, VehicleCategory};
 use pengvin_kit::prelude::*;
 use preset::Entry;
+use spawn_position::Placement;
 
 const SPAWN: &str = "pengvin:spawn_vehicle";
 const SPAWN_RESULT: &str = "pengvin:spawn_vehicle_result";
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(65);
 const ROWS: usize = 8;
+const MAX_FAVORITES: usize = 64;
+const MAX_FAVORITES_BYTES: u64 = 32 * 1024;
+const FAVORITES_FILE: &str = "MenuFavourites.tsv";
 const PAD_OPEN: u32 = PAD_RIGHT_SHOULDER | PAD_DPAD_DOWN;
 const PAD_PAGING: u32 = PAD_LEFT_SHOULDER | PAD_RIGHT_SHOULDER;
 const THEMES: &[&str] = &["Modern", "Classic"];
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum SpawnerFilter {
+    #[default]
+    All,
+    Saved,
+    Category(SpawnerCategory),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(usize)]
+enum SpawnerCategory {
+    Super,
+    Sports,
+    SportsClassics,
+    Muscle,
+    CoupesSedans,
+    SuvsPickups,
+    VansBuses,
+    IndustrialUtility,
+    OffRoad,
+    Motorcycles,
+    CyclesTrains,
+    Boats,
+    Helicopters,
+    Planes,
+    EmergencyMilitary,
+}
+
+impl SpawnerCategory {
+    #[allow(
+        unreachable_patterns,
+        reason = "The pinned SDK has only bucketed categories"
+    )]
+    fn from_vehicle(category: VehicleCategory) -> Option<Self> {
+        Some(match category {
+            VehicleCategory::Super => Self::Super,
+            VehicleCategory::Sports => Self::Sports,
+            VehicleCategory::SportsClassics => Self::SportsClassics,
+            VehicleCategory::Muscle => Self::Muscle,
+            VehicleCategory::CoupesSedans => Self::CoupesSedans,
+            VehicleCategory::SuvsPickups => Self::SuvsPickups,
+            VehicleCategory::VansBuses => Self::VansBuses,
+            VehicleCategory::IndustrialUtility => Self::IndustrialUtility,
+            VehicleCategory::OffRoad => Self::OffRoad,
+            VehicleCategory::Motorcycles => Self::Motorcycles,
+            VehicleCategory::Bicycles | VehicleCategory::TrailersTrains => Self::CyclesTrains,
+            VehicleCategory::Boats => Self::Boats,
+            VehicleCategory::Helicopters => Self::Helicopters,
+            VehicleCategory::Planes => Self::Planes,
+            VehicleCategory::EmergencyMilitary => Self::EmergencyMilitary,
+            _ => return None,
+        })
+    }
+}
+
+struct VehicleCatalog {
+    entries: Vec<Entry>,
+    saved_len: usize,
+    categories: [Box<[usize]>; 15],
+}
+
+enum VehicleList<'a> {
+    Prefix(usize),
+    Indexed(&'a [usize]),
+}
+
+impl VehicleList<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Prefix(len) => *len,
+            Self::Indexed(indices) => indices.len(),
+        }
+    }
+
+    fn entry_index(&self, row: usize) -> Option<usize> {
+        match self {
+            Self::Prefix(len) => (row < *len).then_some(row),
+            Self::Indexed(indices) => indices.get(row).copied(),
+        }
+    }
+}
+
+impl VehicleCatalog {
+    fn new(entries: Vec<Entry>, saved_len: usize) -> Self {
+        let mut categories = std::array::from_fn(|_| Vec::new());
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(category) = SpawnerCategory::from_vehicle(entry.vehicle.category) {
+                categories[category as usize].push(index);
+            }
+        }
+        Self {
+            entries,
+            saved_len,
+            categories: categories.map(Vec::into_boxed_slice),
+        }
+    }
+
+    fn list(&self, filter: SpawnerFilter) -> VehicleList<'_> {
+        match filter {
+            SpawnerFilter::All => VehicleList::Prefix(self.entries.len()),
+            SpawnerFilter::Saved => VehicleList::Prefix(self.saved_len),
+            SpawnerFilter::Category(category) => {
+                VehicleList::Indexed(&self.categories[category as usize])
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Page {
     #[default]
     Main,
+    Favourites,
     Player,
     Health,
     Movement,
@@ -44,15 +159,92 @@ enum Page {
     Wanted,
     Vehicle,
     Spawner,
+    SpawnerFolders,
+    SpawnerCars,
+    SpawnerBikes,
+    SpawnerAircraft,
+    SpawnerSpecial,
     Teleport,
     SavedLocations,
+    LandmarkTeleport,
     WaypointManager,
     WaypointPresets,
     SavedWaypoints,
     World,
-    WeatherPresets,
+    WorldTime,
+    WorldWeather,
+    WeatherGroups,
+    WeatherGroup,
     Weapons,
     Scripts,
+}
+
+#[derive(Clone, Copy)]
+enum Selector {
+    KarmaTier,
+    KarmaScore,
+    KarmaTarget,
+    RelationshipPoints,
+    WantedLevel,
+    CashAmount,
+    ClockHour,
+    ClockMinute,
+}
+
+#[derive(Clone, Copy)]
+enum CashOp {
+    AddPocket,
+    RemovePocket,
+    ZeroPocket,
+    AddBuckMe,
+    RemoveBuckMe,
+    ZeroBuckMe,
+}
+
+const CASH_AMOUNTS: [i64; 6] = [100, 500, 1_000, 5_000, 10_000, 25_000];
+
+const KARMA_TARGETS: [&str; 3] = ["Jason", "Lucia", "Both"];
+
+#[derive(Clone, Copy)]
+enum KarmaAction {
+    Read,
+    Clear,
+    Lock,
+}
+
+const KARMA_TIERS: [&str; 5] = [
+    "Professional",
+    "Hardened",
+    "Violent",
+    "Psycho",
+    "Irredeemable",
+];
+
+#[derive(Clone, Copy)]
+struct Selectors {
+    karma_tier: usize,
+    karma_score: f32,
+    karma_target: usize,
+    relationship_points: i32,
+    wanted_level: u8,
+    cash_amount: usize,
+    clock_hour: u8,
+    clock_minute: u8,
+}
+
+impl Default for Selectors {
+    fn default() -> Self {
+        Self {
+            karma_tier: 0,
+            karma_score: 0.0,
+            karma_target: 2,
+            relationship_points: 50,
+            wanted_level: 0,
+            cash_amount: 2,
+            clock_hour: 12,
+            clock_minute: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +252,115 @@ enum Item {
     Page(Page),
     Action(Action),
     SaveWaypoint,
+    SpawnerFilter(SpawnerFilter),
+    WeatherGroup(usize),
+    Selector(Selector),
+    ApplySelector(Selector),
+    KarmaAction(KarmaAction),
+    CashAction(CashOp),
+    ApplyClock,
 }
+
+const SPAWNER_FOLDER_ROWS: &[(&str, Item)] = &[
+    ("Cars & Trucks", Item::Page(Page::SpawnerCars)),
+    ("Bikes & Off-Road", Item::Page(Page::SpawnerBikes)),
+    ("Aircraft & Boats", Item::Page(Page::SpawnerAircraft)),
+    ("Special & Saved", Item::Page(Page::SpawnerSpecial)),
+];
+
+const SPAWNER_CAR_ROWS: &[(&str, Item)] = &[
+    (
+        "Super",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Super)),
+    ),
+    (
+        "Sports",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Sports)),
+    ),
+    (
+        "Sports Classics",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::SportsClassics)),
+    ),
+    (
+        "Muscle",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Muscle)),
+    ),
+    (
+        "Coupes, Sedans & Compacts",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::CoupesSedans)),
+    ),
+    (
+        "SUVs & Pickups",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::SuvsPickups)),
+    ),
+    (
+        "Vans & Buses",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::VansBuses)),
+    ),
+    (
+        "Trucks & Utility",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::IndustrialUtility)),
+    ),
+];
+
+const SPAWNER_BIKE_ROWS: &[(&str, Item)] = &[
+    (
+        "Off-Road",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::OffRoad)),
+    ),
+    (
+        "Motorcycles",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Motorcycles)),
+    ),
+    (
+        "Cycles & Trains",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::CyclesTrains)),
+    ),
+];
+
+const SPAWNER_AIRCRAFT_ROWS: &[(&str, Item)] = &[
+    (
+        "Boats",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Boats)),
+    ),
+    (
+        "Helicopters",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Helicopters)),
+    ),
+    (
+        "Planes",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::Planes)),
+    ),
+];
+
+const SPAWNER_SPECIAL_ROWS: &[(&str, Item)] = &[
+    (
+        "Emergency & Military",
+        Item::SpawnerFilter(SpawnerFilter::Category(SpawnerCategory::EmergencyMilitary)),
+    ),
+    ("Saved Vehicles", Item::SpawnerFilter(SpawnerFilter::Saved)),
+    ("All Vehicles", Item::SpawnerFilter(SpawnerFilter::All)),
+];
+
+const WEATHER_GROUPS: &[(&str, &[usize])] = &[
+    ("Clear & Fair", &[0, 1, 2, 3, 4]),
+    ("Clouds", &[5, 6, 7, 8, 9, 10, 11]),
+    ("Haze & Mist", &[12, 13, 14, 15, 16]),
+    ("Fog", &[17, 18, 19]),
+    ("Rain", &[20, 21, 22, 23, 24, 25]),
+    ("Storms", &[26, 27, 28, 29, 30, 31]),
+    ("Special", &[32]),
+];
+
+const WEATHER_GROUP_ROWS: &[(&str, Item)] = &[
+    ("Clear & Fair", Item::WeatherGroup(0)),
+    ("Clouds", Item::WeatherGroup(1)),
+    ("Haze & Mist", Item::WeatherGroup(2)),
+    ("Fog", Item::WeatherGroup(3)),
+    ("Rain", Item::WeatherGroup(4)),
+    ("Storms", Item::WeatherGroup(5)),
+    ("Special", Item::WeatherGroup(6)),
+];
 
 #[derive(Clone, Copy)]
 enum Request {
@@ -76,26 +376,71 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::Main => "Main Menu",
+            Self::Favourites => "Favourites",
             Self::Player => "Player",
             Self::Health => "Health & Recovery",
             Self::Movement => "Movement & Physics",
             Self::BodyStats => "Body & Stats",
             Self::Cash => "Cash & BuckMe",
-            Self::Relationship => "Relationship & Karma",
-            Self::CriminalProfile => "Criminal Record & Karma",
+            Self::Relationship => "Relationship",
+            Self::CriminalProfile => "Criminal Profile & Karma",
             Self::Wanted => "Set Wanted Level",
             Self::Vehicle => "Vehicle",
             Self::Spawner => "Vehicle Spawner",
+            Self::SpawnerFolders => "Vehicle Categories",
+            Self::SpawnerCars => "Cars & Trucks",
+            Self::SpawnerBikes => "Bikes & Off-Road",
+            Self::SpawnerAircraft => "Aircraft & Boats",
+            Self::SpawnerSpecial => "Special & Saved",
             Self::Teleport => "Teleport",
             Self::SavedLocations => "Saved Locations",
+            Self::LandmarkTeleport => "Teleport to Landmark",
             Self::WaypointManager => "Waypoint Manager",
-            Self::WaypointPresets => "Menyoo Landmarks",
+            Self::WaypointPresets => "GTA VI Landmarks",
             Self::SavedWaypoints => "Saved Waypoints",
             Self::World => "World",
-            Self::WeatherPresets => "All Weather Presets",
+            Self::WorldTime => "Time",
+            Self::WorldWeather => "Weather",
+            Self::WeatherGroups => "All Weather Presets",
+            Self::WeatherGroup => "Weather Presets",
             Self::Weapons => "Weapons",
             Self::Scripts => "Scripts & Macros",
         }
+    }
+
+    fn from_title(title: &str) -> Option<Self> {
+        Some(match title {
+            "Main Menu" => Self::Main,
+            "Favourites" => Self::Favourites,
+            "Player" => Self::Player,
+            "Health & Recovery" => Self::Health,
+            "Movement & Physics" => Self::Movement,
+            "Body & Stats" => Self::BodyStats,
+            "Cash & BuckMe" => Self::Cash,
+            "Relationship" => Self::Relationship,
+            "Criminal Profile & Karma" => Self::CriminalProfile,
+            "Set Wanted Level" => Self::Wanted,
+            "Vehicle" => Self::Vehicle,
+            "Vehicle Spawner" => Self::Spawner,
+            "Vehicle Categories" => Self::SpawnerFolders,
+            "Cars & Trucks" => Self::SpawnerCars,
+            "Bikes & Off-Road" => Self::SpawnerBikes,
+            "Aircraft & Boats" => Self::SpawnerAircraft,
+            "Special & Saved" => Self::SpawnerSpecial,
+            "Teleport" => Self::Teleport,
+            "Saved Locations" => Self::SavedLocations,
+            "Teleport to Landmark" => Self::LandmarkTeleport,
+            "Waypoint Manager" => Self::WaypointManager,
+            "GTA VI Landmarks" => Self::WaypointPresets,
+            "Saved Waypoints" => Self::SavedWaypoints,
+            "World" => Self::World,
+            "Time" => Self::WorldTime,
+            "Weather" => Self::WorldWeather,
+            "All Weather Presets" => Self::WeatherGroups,
+            "Weapons" => Self::Weapons,
+            "Scripts & Macros" => Self::Scripts,
+            _ => return None,
+        })
     }
 
     fn rows(self) -> &'static [(&'static str, Item)] {
@@ -109,6 +454,7 @@ impl Page {
                 ("World", Open(Self::World)),
                 ("Weapons", Open(Self::Weapons)),
                 ("Scripts & Macros", Open(Self::Scripts)),
+                ("Favourites", Open(Self::Favourites)),
             ],
             Self::Player => &[
                 ("Heal & Refill", Do(Heal)),
@@ -127,37 +473,43 @@ impl Page {
                 ("Read Attribute Ranks", Do(ReadAttributes)),
                 ("Max All Attributes", Do(MaxAttributes)),
                 ("Reset Attribute Ranks", Do(ResetAttributes)),
-                ("Relationship & Karma", Open(Self::Relationship)),
+                ("Relationship", Open(Self::Relationship)),
+                ("Criminal Profile & Karma", Open(Self::CriminalProfile)),
             ],
             Self::Relationship => &[
                 ("Read Relationship", Do(ReadRelationship)),
-                ("Set Relationship 25", Do(SetRelationship(25))),
-                ("Set Relationship 50", Do(SetRelationship(50))),
-                ("Set Relationship 75", Do(SetRelationship(75))),
-                ("Set Relationship 100", Do(SetRelationship(100))),
+                (
+                    "Relationship Points",
+                    Item::Selector(Selector::RelationshipPoints),
+                ),
+                (
+                    "Apply Relationship",
+                    Item::ApplySelector(Selector::RelationshipPoints),
+                ),
                 ("Lock Relationship", Do(ToggleRelationshipLock)),
-                ("Criminal Record & Karma", Open(Self::CriminalProfile)),
             ],
             Self::CriminalProfile => &[
-                ("Read Profile & Karma", Do(ReadKarma)),
-                ("Set Professional", Do(SetKarmaTier(0))),
-                ("Set Hardened", Do(SetKarmaTier(1))),
-                ("Set Violent", Do(SetKarmaTier(2))),
-                ("Set Psycho", Do(SetKarmaTier(3))),
-                ("Set Irredeemable", Do(SetKarmaTier(4))),
-                ("Clear Irredeemable", Do(ClearIrredeemable)),
-                ("Lock Profile & Karma", Do(ToggleKarmaLock)),
+                ("Read Profile & Karma", Item::KarmaAction(KarmaAction::Read)),
+                ("Protagonist", Item::Selector(Selector::KarmaTarget)),
+                ("Profile", Item::Selector(Selector::KarmaTier)),
+                ("Apply Profile", Item::ApplySelector(Selector::KarmaTier)),
+                ("Karma Score", Item::Selector(Selector::KarmaScore)),
+                (
+                    "Apply Karma Score",
+                    Item::ApplySelector(Selector::KarmaScore),
+                ),
+                ("Clear Irredeemable", Item::KarmaAction(KarmaAction::Clear)),
+                ("Lock Profile & Karma", Item::KarmaAction(KarmaAction::Lock)),
             ],
             Self::Cash => &[
                 ("Refresh Cash & BuckMe", Do(RefreshCash)),
-                ("Add $1,000 Pocket Cash", Do(AddPocket(1_000))),
-                ("Add $10,000 Pocket Cash", Do(AddPocket(10_000))),
-                ("Remove $1,000 Pocket Cash", Do(RemovePocket(1_000))),
-                ("Zero Pocket Cash", Do(ZeroPocket)),
-                ("Add $10,000 BuckMe", Do(AddBuckMe(10_000))),
-                ("Add $100,000 BuckMe", Do(AddBuckMe(100_000))),
-                ("Remove $10,000 BuckMe", Do(RemoveBuckMe(10_000))),
-                ("Zero BuckMe", Do(ZeroBuckMe)),
+                ("Cash Amount", Item::Selector(Selector::CashAmount)),
+                ("Add Pocket Cash", Item::CashAction(CashOp::AddPocket)),
+                ("Remove Pocket Cash", Item::CashAction(CashOp::RemovePocket)),
+                ("Zero Pocket Cash", Item::CashAction(CashOp::ZeroPocket)),
+                ("Add BuckMe", Item::CashAction(CashOp::AddBuckMe)),
+                ("Remove BuckMe", Item::CashAction(CashOp::RemoveBuckMe)),
+                ("Zero BuckMe", Item::CashAction(CashOp::ZeroBuckMe)),
             ],
             Self::Health => &[
                 ("Heal & Refill", Do(Heal)),
@@ -167,7 +519,10 @@ impl Page {
                 ("Refill Focus", Do(RefillFocus)),
                 ("Infinite Focus", Do(InfiniteFocus)),
                 ("Never Drown", Do(NeverDrown)),
+                ("Infinite Breath", Do(InfiniteBreath)),
                 ("Force Ragdoll", Do(ForceRagdoll)),
+                ("Use Nearest Scenario", Do(UseScenario)),
+                ("Fix World Prompts", Do(FixWorldPrompts)),
             ],
             Self::Movement => &[
                 ("Fast Run", Do(FastRun)),
@@ -179,16 +534,15 @@ impl Page {
                 ("No Slow-Mo Cams", Do(NoSlowMo)),
             ],
             Self::Wanted => &[
+                ("Wanted Level", Item::Selector(Selector::WantedLevel)),
+                (
+                    "Apply Wanted Level",
+                    Item::ApplySelector(Selector::WantedLevel),
+                ),
                 ("Clear Pursuit", Do(SetWanted(0))),
-                ("1 Star", Do(SetWanted(1))),
-                ("2 Stars", Do(SetWanted(2))),
-                ("3 Stars", Do(SetWanted(3))),
-                ("4 Stars", Do(SetWanted(4))),
-                ("5 Stars", Do(SetWanted(5))),
-                ("6 Stars", Do(SetWanted(6))),
             ],
             Self::Vehicle => &[
-                ("Vehicle Spawner", Open(Self::Spawner)),
+                ("Vehicle Spawner", Open(Self::SpawnerFolders)),
                 ("Repair Vehicle", Do(Repair)),
                 ("Clean Vehicle", Do(Clean)),
                 ("Start Engine", Do(EngineOn)),
@@ -202,37 +556,72 @@ impl Page {
                 ("Teleport to Waypoint", Do(Waypoint)),
                 ("Remember Current Location", Do(SaveLocation)),
                 ("Return to Remembered Location", Do(ReturnToLocation)),
+                ("Teleport to Landmark", Open(Self::LandmarkTeleport)),
                 ("Waypoint Manager", Open(Self::WaypointManager)),
                 ("Saved Locations", Open(Self::SavedLocations)),
             ],
             Self::WaypointManager => &[
-                ("Menyoo Landmarks", Open(Self::WaypointPresets)),
+                ("GTA VI Landmarks", Open(Self::WaypointPresets)),
                 ("Saved Waypoints", Open(Self::SavedWaypoints)),
                 ("Save Active Map Pin", Item::SaveWaypoint),
                 ("Clear Map Pin", Do(ClearWaypoint)),
             ],
-            Self::WaypointPresets | Self::SavedWaypoints => &[],
+            Self::WaypointPresets | Self::SavedWaypoints | Self::LandmarkTeleport => &[],
             Self::World => &[
+                ("Time", Open(Self::WorldTime)),
+                ("Weather", Open(Self::WorldWeather)),
+            ],
+            Self::WorldTime => &[
+                ("Clock Hour", Item::Selector(Selector::ClockHour)),
+                ("Clock Minute", Item::Selector(Selector::ClockMinute)),
+                ("Apply Clock Time", Item::ApplyClock),
                 ("Dawn", Do(SetTime(6, 0, 0))),
                 ("Noon", Do(SetTime(12, 0, 0))),
                 ("Dusk", Do(SetTime(18, 0, 0))),
                 ("Midnight", Do(SetTime(0, 0, 0))),
+                ("Toggle Freeze Clock", Do(FreezeClock)),
+            ],
+            Self::WorldWeather => &[
                 ("Clear Skies", Do(Weather("am_clear"))),
                 ("Overcast", Do(Weather("am_overcast"))),
                 ("Fog", Do(Weather("am_fog"))),
                 ("Rain", Do(Weather("am_rain"))),
                 ("Return Weather to Game", Do(ReleaseWeather)),
-                ("Toggle Freeze Clock", Do(FreezeClock)),
-                ("All Weather Presets", Open(Self::WeatherPresets)),
+                ("All Weather Presets", Open(Self::WeatherGroups)),
             ],
+            Self::WeatherGroups => WEATHER_GROUP_ROWS,
             Self::Weapons => &[
                 ("Refill Current Weapon", Do(RefillAmmo)),
                 ("Toggle Infinite Ammo", Do(InfiniteAmmo)),
                 ("Toggle No Reload", Do(NoReload)),
             ],
-            Self::Spawner | Self::Scripts | Self::SavedLocations | Self::WeatherPresets => &[],
+            Self::Spawner | Self::Favourites => &[],
+            Self::SpawnerFolders => SPAWNER_FOLDER_ROWS,
+            Self::SpawnerCars => SPAWNER_CAR_ROWS,
+            Self::SpawnerBikes => SPAWNER_BIKE_ROWS,
+            Self::SpawnerAircraft => SPAWNER_AIRCRAFT_ROWS,
+            Self::SpawnerSpecial => SPAWNER_SPECIAL_ROWS,
+            Self::Scripts | Self::SavedLocations | Self::WeatherGroup => &[],
         }
     }
+}
+
+struct Notice {
+    text: String,
+    until: Instant,
+}
+
+struct SpawnFollowup {
+    snapshot: spawn_seat::Snapshot,
+    options: preset::VehicleOptions,
+    seat_player: bool,
+    road: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Favorite {
+    page: Page,
+    label: &'static str,
 }
 
 #[derive(Default)]
@@ -242,12 +631,18 @@ struct Menu {
     selected: usize,
     queued: Option<Request>,
     pending: Option<Instant>,
-    seat: Option<(spawn_seat::Snapshot, preset::VehicleOptions)>,
+    seat: Option<SpawnFollowup>,
     seat_ready: bool,
     seat_unavailable: bool,
     status: String,
     pad_previous: u32,
     saved_locations: Vec<locations::Location>,
+    favorites: Vec<Favorite>,
+    favorites_load_failed: bool,
+    spawner_filter: SpawnerFilter,
+    spawner_parent: Option<Page>,
+    weather_group: usize,
+    selectors: Selectors,
     player_toggles: [Option<bool>; 2],
     ammo_toggles: [Option<bool>; 2],
     tires: Option<bool>,
@@ -256,13 +651,83 @@ struct Menu {
     stamina: Option<bool>,
     focus_infinite: bool,
     never_drown: Option<bool>,
+    infinite_breath: bool,
     clock_frozen: Option<bool>,
     movement: [Option<bool>; 7],
     relationship_locked: bool,
-    karma_locked: bool,
+    notice: Option<Notice>,
 }
 
 impl Menu {
+    fn adjust_selector(&mut self, selector: Selector, delta: i32) {
+        match selector {
+            Selector::KarmaTier => {
+                self.selectors.karma_tier = (self.selectors.karma_tier as i32 + delta)
+                    .rem_euclid(KARMA_TIERS.len() as i32)
+                    as usize;
+            }
+            Selector::KarmaScore => {
+                self.selectors.karma_score =
+                    (self.selectors.karma_score + delta as f32 * 5.0).clamp(-100.0, 10.0);
+            }
+            Selector::KarmaTarget => {
+                self.selectors.karma_target = (self.selectors.karma_target as i32 + delta)
+                    .rem_euclid(KARMA_TARGETS.len() as i32)
+                    as usize;
+            }
+            Selector::RelationshipPoints => {
+                self.selectors.relationship_points =
+                    (self.selectors.relationship_points + delta * 5).clamp(0, 100);
+            }
+            Selector::WantedLevel => {
+                self.selectors.wanted_level =
+                    (i32::from(self.selectors.wanted_level) + delta).rem_euclid(7) as u8;
+            }
+            Selector::CashAmount => {
+                self.selectors.cash_amount = (self.selectors.cash_amount as i32 + delta)
+                    .rem_euclid(CASH_AMOUNTS.len() as i32)
+                    as usize;
+            }
+            Selector::ClockHour => {
+                self.selectors.clock_hour =
+                    (i32::from(self.selectors.clock_hour) + delta).rem_euclid(24) as u8;
+            }
+            Selector::ClockMinute => {
+                self.selectors.clock_minute =
+                    (i32::from(self.selectors.clock_minute) + delta * 5).rem_euclid(60) as u8;
+            }
+        }
+    }
+
+    fn selector_value(&self, selector: Selector) -> String {
+        match selector {
+            Selector::KarmaTier => KARMA_TIERS[self.selectors.karma_tier].to_owned(),
+            Selector::KarmaScore => format!("{:+.0}", self.selectors.karma_score),
+            Selector::KarmaTarget => KARMA_TARGETS[self.selectors.karma_target].to_owned(),
+            Selector::RelationshipPoints => self.selectors.relationship_points.to_string(),
+            Selector::WantedLevel => match self.selectors.wanted_level {
+                0 => "Clear".into(),
+                1 => "1 star".into(),
+                stars => format!("{stars} stars"),
+            },
+            Selector::CashAmount => format_money(CASH_AMOUNTS[self.selectors.cash_amount]),
+            Selector::ClockHour => format!("{:02}", self.selectors.clock_hour),
+            Selector::ClockMinute => format!("{:02}", self.selectors.clock_minute),
+        }
+    }
+
+    fn selected_cash_amount(&self) -> i64 {
+        CASH_AMOUNTS[self.selectors.cash_amount]
+    }
+
+    fn karma_target(&self) -> karma::Target {
+        match self.selectors.karma_target {
+            0 => karma::Target::Jason,
+            1 => karma::Target::Lucia,
+            _ => karma::Target::Both,
+        }
+    }
+
     fn toggle_indicator(&self, item: Item) -> Option<Option<bool>> {
         let Item::Action(action) = item else {
             return None;
@@ -278,6 +743,7 @@ impl Menu {
             Action::InfiniteStamina => self.stamina,
             Action::InfiniteFocus => Some(self.focus_infinite),
             Action::NeverDrown => self.never_drown,
+            Action::InfiniteBreath => Some(self.infinite_breath),
             Action::FreezeClock => self.clock_frozen,
             Action::FastRun => self.movement[0],
             Action::FastSwim => self.movement[1],
@@ -287,7 +753,6 @@ impl Menu {
             Action::AutoClean => self.movement[5],
             Action::NoSlowMo => self.movement[6],
             Action::ToggleRelationshipLock => Some(self.relationship_locked),
-            Action::ToggleKarmaLock => Some(self.karma_locked),
             _ => return None,
         })
     }
@@ -316,47 +781,80 @@ impl Menu {
         }
     }
 
-    fn count(&self, vehicles: usize, scripts: usize) -> usize {
+    fn count(&self, catalog: &VehicleCatalog, scripts: usize) -> usize {
         match self.page {
-            Page::Spawner => vehicles,
+            Page::Spawner => catalog.list(self.spawner_filter).len(),
             Page::Scripts => scripts + 1,
+            Page::Favourites => self.favorites.len().max(1),
             Page::SavedLocations => self.saved_locations.len() + 1,
             Page::SavedWaypoints => self.saved_locations.len() + 1,
-            Page::WaypointPresets => waypoints::PRESETS.len(),
-            Page::WeatherPresets => pengvin_kit::WEATHERS.len(),
+            Page::WaypointPresets | Page::LandmarkTeleport => waypoints::PRESETS.len(),
+            Page::WeatherGroup => WEATHER_GROUPS[self.weather_group].1.len(),
             page => page.rows().len(),
         }
     }
 
-    fn navigate(&mut self, key: u8, repeat: bool, count: usize) {
+    fn navigate(&mut self, key: u8, repeat: bool, catalog: &VehicleCatalog, scripts: usize) {
         match key {
             VK_ESCAPE if !repeat => self.open = false,
             VK_BACK if !repeat => match self.page {
                 Page::Main => self.open = false,
-                Page::Spawner => self.visit(Page::Vehicle),
+                Page::Spawner => {
+                    self.back_to(self.spawner_parent.unwrap_or(Page::SpawnerFolders));
+                }
+                Page::SpawnerFolders => self.back_to(Page::Vehicle),
+                Page::Favourites => self.visit(Page::Main),
+                Page::SpawnerCars
+                | Page::SpawnerBikes
+                | Page::SpawnerAircraft
+                | Page::SpawnerSpecial => self.back_to(Page::SpawnerFolders),
                 Page::SavedLocations => self.visit(Page::Teleport),
+                Page::LandmarkTeleport => self.back_to(Page::Teleport),
                 Page::WaypointManager => self.back_to(Page::Teleport),
                 Page::WaypointPresets | Page::SavedWaypoints => self.back_to(Page::WaypointManager),
-                Page::Relationship => self.back_to(Page::BodyStats),
-                Page::CriminalProfile => self.back_to(Page::Relationship),
+                Page::Relationship | Page::CriminalProfile => self.back_to(Page::BodyStats),
                 Page::Health | Page::Movement | Page::BodyStats | Page::Cash | Page::Wanted => {
                     self.back_to(Page::Player)
                 }
-                Page::WeatherPresets => self.visit(Page::World),
+                Page::WorldTime | Page::WorldWeather => self.back_to(Page::World),
+                Page::WeatherGroups => self.back_to(Page::WorldWeather),
+                Page::WeatherGroup => self.visit(Page::WeatherGroups),
                 _ => self.visit(Page::Main),
             },
-            VK_UP => self.selected = self.selected.checked_sub(1).unwrap_or(count - 1),
-            VK_DOWN => self.selected = (self.selected + 1) % count,
+            VK_LEFT | VK_RIGHT => {
+                if let Some((_, Item::Selector(selector))) =
+                    self.page.rows().get(self.selected).copied()
+                {
+                    self.adjust_selector(selector, if key == VK_RIGHT { 1 } else { -1 });
+                }
+            }
+            VK_UP | VK_DOWN | VK_NEXT => {
+                let count = self.count(catalog, scripts);
+                if count != 0 {
+                    self.selected = match key {
+                        VK_UP => self.selected.checked_sub(1).unwrap_or(count - 1),
+                        VK_DOWN => (self.selected + 1) % count,
+                        _ => (self.selected + ROWS).min(count - 1),
+                    };
+                }
+            }
             VK_PRIOR => self.selected = self.selected.saturating_sub(ROWS),
-            VK_NEXT => self.selected = (self.selected + ROWS).min(count - 1),
             VK_RETURN if !repeat && self.queued.is_none() => match self.page {
                 Page::Spawner if self.pending.is_none() => {
-                    self.queued = Some(Request::Spawn(self.selected));
+                    if let Some(index) =
+                        catalog.list(self.spawner_filter).entry_index(self.selected)
+                    {
+                        self.queued = Some(Request::Spawn(index));
+                    }
                 }
                 Page::Spawner => {}
                 Page::WaypointPresets => {
                     let [x, y, z] = waypoints::PRESETS[self.selected].1;
                     self.queued = Some(Request::Action(Action::PlaceWaypoint(Vec3::new(x, y, z))));
+                }
+                Page::LandmarkTeleport => {
+                    let [x, y, z] = waypoints::PRESETS[self.selected].1;
+                    self.queued = Some(Request::Action(Action::Travel(Vec3::new(x, y, z))));
                 }
                 Page::SavedWaypoints => {
                     self.queued = Some(match self.selected.checked_sub(1) {
@@ -366,9 +864,10 @@ impl Menu {
                         None => Request::SaveWaypoint,
                     });
                 }
-                Page::WeatherPresets => {
+                Page::WeatherGroup => {
+                    let index = WEATHER_GROUPS[self.weather_group].1[self.selected];
                     self.queued = Some(Request::Action(Action::Weather(
-                        pengvin_kit::WEATHERS[self.selected],
+                        pengvin_kit::WEATHERS[index],
                     )));
                 }
                 Page::SavedLocations => {
@@ -379,20 +878,101 @@ impl Menu {
                         None => Request::SaveLocation,
                     });
                 }
+                Page::Favourites => {
+                    if let Some(favorite) = self.favorites.get(self.selected).copied()
+                        && let Some((_, item)) = favorite
+                            .page
+                            .rows()
+                            .iter()
+                            .find(|(label, _)| *label == favorite.label)
+                            .copied()
+                    {
+                        self.activate_item(item);
+                    }
+                }
                 Page::Scripts => {
                     self.queued = Some(match self.selected.checked_sub(1) {
                         Some(index) => Request::RunScript(index),
                         None => Request::StopScript,
                     });
                 }
-                page => match page.rows()[self.selected].1 {
-                    Item::Page(page) => self.visit(page),
-                    Item::SaveWaypoint => self.queued = Some(Request::SaveWaypoint),
-                    Item::Action(action) => self.queued = Some(Request::Action(action)),
-                },
+                page => {
+                    let item = page.rows()[self.selected].1;
+                    self.activate_item(item);
+                }
             },
             _ => {}
         }
+    }
+
+    fn activate_item(&mut self, item: Item) {
+        match item {
+            Item::Page(page) => self.visit(page),
+            Item::SaveWaypoint => self.queued = Some(Request::SaveWaypoint),
+            Item::Action(action) => self.queued = Some(Request::Action(action)),
+            Item::SpawnerFilter(filter) => {
+                self.spawner_filter = filter;
+                self.spawner_parent = Some(self.page);
+                self.visit(Page::Spawner);
+            }
+            Item::WeatherGroup(index) => {
+                self.weather_group = index;
+                self.visit(Page::WeatherGroup);
+            }
+            Item::Selector(_) => {}
+            Item::KarmaAction(action) => {
+                let target = self.karma_target();
+                let action = match action {
+                    KarmaAction::Read => Action::ReadKarma(target),
+                    KarmaAction::Clear => Action::ClearIrredeemable(target),
+                    KarmaAction::Lock => Action::ToggleKarmaLock(target),
+                };
+                self.queued = Some(Request::Action(action));
+            }
+            Item::CashAction(op) => {
+                let amount = self.selected_cash_amount();
+                let action = match op {
+                    CashOp::AddPocket => Action::AddPocket(amount),
+                    CashOp::RemovePocket => Action::RemovePocket(amount),
+                    CashOp::ZeroPocket => Action::ZeroPocket,
+                    CashOp::AddBuckMe => Action::AddBuckMe(amount),
+                    CashOp::RemoveBuckMe => Action::RemoveBuckMe(amount),
+                    CashOp::ZeroBuckMe => Action::ZeroBuckMe,
+                };
+                self.queued = Some(Request::Action(action));
+            }
+            Item::ApplyClock => {
+                self.queued = Some(Request::Action(Action::SetTime(
+                    u32::from(self.selectors.clock_hour),
+                    u32::from(self.selectors.clock_minute),
+                    0,
+                )));
+            }
+            Item::ApplySelector(selector) => {
+                let action = match selector {
+                    Selector::KarmaTier => {
+                        Action::SetKarmaTier(self.karma_target(), self.selectors.karma_tier as i32)
+                    }
+                    Selector::KarmaScore => {
+                        Action::SetKarmaScore(self.karma_target(), self.selectors.karma_score)
+                    }
+                    Selector::KarmaTarget => Action::ReadKarma(self.karma_target()),
+                    Selector::RelationshipPoints => {
+                        Action::SetRelationship(self.selectors.relationship_points)
+                    }
+                    Selector::WantedLevel => Action::SetWanted(self.selectors.wanted_level),
+                    Selector::CashAmount | Selector::ClockHour | Selector::ClockMinute => return,
+                };
+                self.queued = Some(Request::Action(action));
+            }
+        }
+    }
+
+    fn show_notice(&mut self, text: String, milliseconds: u64) {
+        self.notice = Some(Notice {
+            text,
+            until: Instant::now() + Duration::from_millis(milliseconds),
+        });
     }
 
     fn report(&mut self, status: impl Into<String>) {
@@ -401,6 +981,16 @@ impl Menu {
         self.seat_ready = false;
         self.seat_unavailable = false;
         self.status = status.into();
+    }
+
+    fn expire_notice(&mut self, now: Instant) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|notice| now >= notice.until)
+        {
+            self.notice = None;
+        }
     }
 
     fn expire_spawn_reply(&mut self, now: Instant) {
@@ -422,7 +1012,7 @@ impl Menu {
             if self.seat.is_some() {
                 self.seat_ready = true;
             } else if self.seat_unavailable {
-                self.report("Spawned; this build did not expose the vehicle pool for seating");
+                self.report("Spawned; this build did not expose the vehicle pool");
             } else {
                 self.report("Host reported a vehicle spawn");
             }
@@ -434,7 +1024,7 @@ impl Menu {
 
 struct Menyoo {
     host: Host,
-    entries: Vec<Entry>,
+    catalog: VehicleCatalog,
     menu: Arc<Mutex<Menu>>,
     trainer: Mutex<Trainer>,
     theme: Setting<usize>,
@@ -452,37 +1042,96 @@ impl Menyoo {
             return Err("Wait until story mode is ready");
         }
         let player = game.player().ok_or("Player unavailable")?;
-        if player.is_dead() || !player.is_on_foot() || player.is_swimming() {
-            return Err("Stand on foot on dry ground");
-        }
-        let from = player.position().ok_or("Player position unavailable")?;
-        let heading = player
-            .heading()
-            .filter(|angle| angle.is_finite())
-            .ok_or("Player heading unavailable")?;
-        let (sin, cos) = heading.sin_cos();
-        let x = from.x - sin * 6.0;
-        let y = from.y + cos * 6.0;
-        let z = game
-            .ground_below(Vec3::new(x, y, from.z + 3.0))
-            .filter(|ground| (ground - from.z).abs() <= 3.0)
-            .ok_or("Face a clear stretch of ground")?;
-        let target = Vec3::new(x, y, z + 0.3);
+        let placement = Placement::for_vehicle(vehicle);
+        let (target, heading) = placement.target(game, self.host.natives(), player, vehicle)?;
         {
-            let seat_player = self.seat_in_spawn.get();
-            let snapshot = seat_player
+            let road = placement == Placement::Road;
+            let seat_player = placement.can_seat();
+            let identify =
+                self.seat_in_spawn.get() && (seat_player || entry.options.has_settings(road));
+            let snapshot = identify
                 .then(|| spawn_seat::Snapshot::take(self.host, player, vehicle.key, target))
                 .flatten();
             let mut menu = self.menu.lock().unwrap();
-            menu.seat_unavailable = seat_player && snapshot.is_none();
-            menu.seat = snapshot.map(|snapshot| (snapshot, entry.options));
+            menu.seat_unavailable = identify && snapshot.is_none();
+            menu.seat = snapshot.map(|snapshot| SpawnFollowup {
+                snapshot,
+                options: entry.options,
+                seat_player,
+                road,
+            });
         }
-        let order = format!("{} {x} {y} {} {heading}", vehicle.key, target.z);
+        let order = format!(
+            "{} {} {} {} {heading}",
+            vehicle.key, target.x, target.y, target.z
+        );
         self.host
             .events()
             .emit(SPAWN, &order, 0)
             .then_some(())
             .ok_or("Vehicle spawn service refused the request")
+    }
+}
+
+impl Menyoo {
+    fn toggle_favorite(&self) {
+        let mut menu = self.menu.lock().unwrap();
+        if menu.favorites_load_failed {
+            menu.status = format!("Favorites not saved: {FAVORITES_FILE} could not be loaded");
+            return;
+        }
+        let (remove, add) = if menu.page == Page::Favourites {
+            if menu.favorites.is_empty() {
+                menu.status = "No favorites yet - press Tab on a menu option".into();
+                return;
+            }
+            (Some(menu.selected), None)
+        } else {
+            let page = menu.page;
+            let Some(&(label, _)) = page
+                .rows()
+                .get(menu.selected)
+                .filter(|&&(_, item)| pinnable_item(item))
+            else {
+                menu.status = "This row cannot be pinned".into();
+                return;
+            };
+            if let Some(index) = menu
+                .favorites
+                .iter()
+                .position(|favorite| favorite.page == page && favorite.label == label)
+            {
+                (Some(index), None)
+            } else if menu.favorites.len() >= MAX_FAVORITES {
+                menu.status = format!("Favorites limit reached ({MAX_FAVORITES})");
+                return;
+            } else {
+                (None, Some(Favorite { page, label }))
+            }
+        };
+
+        let path = Path::new(self.host.data_dir()).join(FAVORITES_FILE);
+        let next = menu
+            .favorites
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(index, favorite)| (Some(index) != remove).then_some(favorite))
+            .chain(add);
+        if let Err(err) = save_favorites(&path, next) {
+            menu.status = format!("Couldn't save favorites: {err}");
+            return;
+        }
+        if let Some(index) = remove {
+            let removed = menu.favorites.remove(index);
+            if menu.page == Page::Favourites {
+                menu.selected = index.min(menu.favorites.len().saturating_sub(1));
+            }
+            menu.status = format!("Unpinned {}", removed.label);
+        } else if let Some(favorite) = add {
+            menu.favorites.push(favorite);
+            menu.status = format!("Pinned {}", favorite.label);
+        }
     }
 }
 
@@ -499,16 +1148,12 @@ impl NativeMod for Menyoo {
                 host.log(LogLevel::Warn, &format!("{}: {err}", dir.display()));
                 Vec::new()
             });
-        entries.extend(
-            VEHICLES
-                .iter()
-                .filter(|vehicle| preset::is_road_vehicle(vehicle))
-                .map(|vehicle| Entry {
-                    label: vehicle.name.into(),
-                    vehicle,
-                    options: preset::VehicleOptions::default(),
-                }),
-        );
+        let saved_len = entries.len();
+        entries.extend(VEHICLES.iter().map(|vehicle| Entry {
+            label: vehicle.name.into(),
+            vehicle,
+            options: preset::VehicleOptions::default(),
+        }));
         let scripts_dir = Path::new(host.data_dir()).join("scripts");
         let scripts = macros::load(&scripts_dir, |why| host.log(LogLevel::Warn, &why))
             .unwrap_or_else(|why| {
@@ -520,8 +1165,21 @@ impl NativeMod for Menyoo {
             host.log(LogLevel::Warn, &format!("{}: {why}", path.display()));
             Vec::new()
         });
+        let favorites_path = Path::new(host.data_dir()).join(FAVORITES_FILE);
+        let (favorites, favorites_load_failed) = match load_favorites(&favorites_path) {
+            Ok(favorites) => (favorites, false),
+            Err(err) => {
+                host.log(
+                    LogLevel::Warn,
+                    &format!("{}: {err}", favorites_path.display()),
+                );
+                (Vec::new(), true)
+            }
+        };
         let menu = Arc::new(Mutex::new(Menu {
             saved_locations,
+            favorites,
+            favorites_load_failed,
             ..Menu::default()
         }));
         let toggle = Arc::clone(&menu);
@@ -539,7 +1197,7 @@ impl NativeMod for Menyoo {
             })?;
         Ok(Self {
             host,
-            entries,
+            catalog: VehicleCatalog::new(entries, saved_len),
             menu,
             trainer: Mutex::default(),
             theme: host.choice("theme", "Menu style", 0, THEMES).add()?,
@@ -562,17 +1220,7 @@ impl NativeMod for Menyoo {
     }
 
     fn tick(&self, _frame: u32, dt: f64, player_ready: bool) {
-        let (
-            request,
-            show_weapons,
-            show_player,
-            show_health,
-            show_movement,
-            show_relationship,
-            show_vehicle,
-            show_world,
-            seat,
-        ) = {
+        let (request, open_page, seat) = {
             let mut menu = self.menu.lock().unwrap();
             if menu.open {
                 let input = self.host.input();
@@ -582,21 +1230,17 @@ impl NativeMod for Menyoo {
                     input.block_title(BLOCK_KEYBOARD | BLOCK_MOUSE | BLOCK_ALL_PAD);
                 }
             }
-            menu.expire_spawn_reply(Instant::now());
+            let now = Instant::now();
+            menu.expire_notice(now);
+            menu.expire_spawn_reply(now);
             let request = menu.queued.take();
             if matches!(request, Some(Request::Spawn(_))) {
-                menu.pending = Some(Instant::now());
+                menu.pending = Some(now);
                 menu.status = "Waiting for PengVIn to spawn the vehicle...".into();
             }
             (
                 request,
-                menu.open && matches!(menu.page, Page::Weapons),
-                menu.open && matches!(menu.page, Page::Player),
-                menu.open && matches!(menu.page, Page::Health),
-                menu.open && matches!(menu.page, Page::Movement),
-                menu.open && matches!(menu.page, Page::Relationship | Page::CriminalProfile),
-                menu.open && matches!(menu.page, Page::Vehicle),
-                menu.open && matches!(menu.page, Page::World),
+                menu.open.then_some(menu.page),
                 if std::mem::take(&mut menu.seat_ready) {
                     menu.seat.take()
                 } else {
@@ -606,7 +1250,7 @@ impl NativeMod for Menyoo {
         };
         if let Some(Request::Spawn(index)) = request {
             // The host may deliver a result synchronously. Do not hold the menu lock.
-            if let Err(err) = self.dispatch(&self.entries[index], player_ready) {
+            if let Err(err) = self.dispatch(&self.catalog.entries[index], player_ready) {
                 let mut menu = self.menu.lock().unwrap();
                 if menu.pending.is_some() {
                     menu.report(err);
@@ -620,7 +1264,9 @@ impl NativeMod for Menyoo {
                 trainer.cancel_macro_travel(self.host.natives());
                 let program = &self.scripts[index];
                 *runner = Some(macros::Runner::new(program));
-                self.menu.lock().unwrap().status = format!("Running {}", program.name);
+                let mut menu = self.menu.lock().unwrap();
+                menu.selected = 0;
+                menu.status = format!("Running {} — Enter stops it", program.name);
             }
             Some(Request::StopScript) => {
                 trainer.cancel_macro_travel(self.host.natives());
@@ -632,58 +1278,66 @@ impl NativeMod for Menyoo {
             }
             _ => {}
         }
-        if runner.is_none()
-            && !trainer.active()
-            && !show_weapons
-            && !show_player
-            && !show_health
-            && !show_movement
-            && !show_relationship
-            && !show_vehicle
-            && !show_world
-            && seat.is_none()
-            && !matches!(
-                request,
-                Some(Request::Action(_) | Request::SaveLocation | Request::SaveWaypoint)
-            )
+        let needs_player = runner.is_some()
+            || trainer.active()
+            || seat.is_some()
+            || matches!(request, Some(Request::Action(_) | Request::SaveLocation))
+            || matches!(
+                open_page,
+                Some(Page::Player | Page::Health | Page::Movement | Page::Vehicle | Page::Weapons)
+            );
+        if !needs_player
+            && open_page != Some(Page::WorldTime)
+            && !matches!(request, Some(Request::SaveWaypoint))
         {
+            if open_page == Some(Page::Relationship) {
+                self.menu.lock().unwrap().relationship_locked = trainer.relationship_locked();
+            }
             return;
         }
         let game = self.host.game();
         let ready = player_ready && !game.is_faded_out() && !game.is_switching_character();
-        let player = ready
+        let player = (ready && needs_player)
             .then(|| game.player())
             .flatten()
             .filter(|ped| !ped.is_dead());
         let natives = self.host.natives();
-        if let Some(status) = trainer.poll_wipe(self.host, player, dt) {
-            self.menu.lock().unwrap().status = status.into();
-        }
         if let Some(status) = trainer.poll_wanted(player, dt) {
             self.menu.lock().unwrap().status = status;
         }
         if ready && let Some(result) = trainer.confirm_tracker(natives, dt) {
             self.menu.lock().unwrap().status = result.into();
         }
-        if let Some((snapshot, options)) = seat {
+        if let Some(SpawnFollowup {
+            snapshot,
+            options,
+            seat_player,
+            road,
+        }) = seat
+        {
             let result = (|| {
                 let player = player.ok_or("Spawned; player unavailable for identification")?;
                 let spawn = snapshot.identify(self.host, player)?;
-                spawn.seat(self.host, player)?;
                 let vehicle = spawn.cells();
-                let applied = options.apply(natives, vehicle);
+                let applied = options.apply(natives, vehicle, road);
                 if !applied {
                     self.host.log(
                         LogLevel::Warn,
                         "The game refused one or more vehicle preset settings",
                     );
                 }
-                Ok(if options.disable_tracker != Some(false) {
-                    trainer.spawned_tracker(natives, vehicle)
-                } else if applied {
-                    "Driver seat requested; preset keeps its tracker"
-                } else {
-                    "Driver seat requested; some preset settings were refused"
+                if seat_player {
+                    spawn.seat(self.host, player)?;
+                }
+                Ok(match (seat_player, road, applied) {
+                    (true, true, _) if options.disable_tracker != Some(false) => {
+                        trainer.spawned_tracker(natives, vehicle)
+                    }
+                    (true, _, false) => "Driver seat requested; some preset settings were refused",
+                    (true, true, true) => "Driver seat requested; preset keeps its tracker",
+                    (true, false, true) => "Driver seat requested",
+                    (false, _, true) => "Spawned; preset settings applied",
+                    (false, _, false) => "Spawned; some preset settings were refused",
                 })
             })();
             self.menu
@@ -736,7 +1390,12 @@ impl NativeMod for Menyoo {
                 .and_then(|player| {
                     trainer.run(self.host, game, player, action, ActionSource::Menu)
                 });
-            self.menu.lock().unwrap().status = result.unwrap_or_else(|why| why).into();
+            let notice = trainer.take_notice();
+            let mut menu = self.menu.lock().unwrap();
+            menu.status = result.unwrap_or_else(|why| why).into();
+            if let Some(text) = notice {
+                menu.show_notice(text, 5000);
+            }
         } else if !trainer.travel_active()
             && let Some(player) = player
             && let Some(running) = runner.as_mut()
@@ -744,13 +1403,19 @@ impl NativeMod for Menyoo {
             use macros::Poll;
             let end = match running.tick(dt) {
                 Poll::Notify(message) => {
-                    self.host.toast(message, 2500);
+                    self.menu
+                        .lock()
+                        .unwrap()
+                        .show_notice(message.to_owned(), 2500);
                     None
                 }
-                Poll::Action(action) => trainer
-                    .run(self.host, game, player, action, ActionSource::Macro)
-                    .err()
-                    .map(|why| format!("Script stopped: {why}")),
+                Poll::Action(action) => {
+                    let result = trainer.run(self.host, game, player, action, ActionSource::Macro);
+                    if let Some(text) = trainer.take_notice() {
+                        self.menu.lock().unwrap().show_notice(text, 5000);
+                    }
+                    result.err().map(|why| format!("Script stopped: {why}"))
+                }
                 Poll::Waiting => None,
                 Poll::Done => Some("Script completed".into()),
             };
@@ -763,13 +1428,13 @@ impl NativeMod for Menyoo {
         if ready {
             trainer.maintain(self.host, natives, player, dt);
         }
-        if show_player {
+        if open_page == Some(Page::Player) {
             let invisible = player.and_then(|player| native_actions::invisible(natives, player));
             let mut menu = self.menu.lock().unwrap();
             menu.player_toggles = trainer.player_toggles();
             menu.invisible = invisible;
         }
-        if show_health {
+        if open_page == Some(Page::Health) {
             let stamina = player.and_then(|player| {
                 native_actions::ped_flag(natives, player, native_actions::INFINITE_STAMINA)
             });
@@ -787,22 +1452,21 @@ impl NativeMod for Menyoo {
             menu.stamina = stamina;
             menu.focus_infinite = trainer.infinite_focus();
             menu.never_drown = never_drown;
+            menu.infinite_breath = trainer.infinite_breath();
         }
-        if show_movement {
+        if open_page == Some(Page::Movement) {
             let mut movement = trainer.movement_toggles();
-            if let Some(level) =
-                player.and_then(|player| native_actions::drunk_level(natives, player))
-            {
-                movement[4] = Some(level > 0 || movement[4] == Some(true));
+            if movement[4] != Some(true) {
+                movement[4] = player
+                    .and_then(|player| native_actions::drunk_level(natives, player))
+                    .map(|level| level > 0);
             }
             self.menu.lock().unwrap().movement = movement;
         }
-        if show_relationship {
-            let mut menu = self.menu.lock().unwrap();
-            menu.relationship_locked = trainer.relationship_locked();
-            menu.karma_locked = trainer.karma_locked();
+        if open_page == Some(Page::Relationship) {
+            self.menu.lock().unwrap().relationship_locked = trainer.relationship_locked();
         }
-        if show_vehicle {
+        if open_page == Some(Page::Vehicle) {
             let vehicle = player.and_then(|player| player.vehicle());
             let tires =
                 vehicle.and_then(|vehicle| preset::bulletproof_tires(natives, vehicle.cells()));
@@ -811,13 +1475,13 @@ impl NativeMod for Menyoo {
             menu.tires = tires;
             menu.locked = locked;
         }
-        if show_world {
+        if open_page == Some(Page::WorldTime) {
             let frozen = ready
                 .then(|| native_actions::clock_paused(natives))
                 .flatten();
             self.menu.lock().unwrap().clock_frozen = frozen;
         }
-        if show_weapons {
+        if open_page == Some(Page::Weapons) {
             let ammo = [false, true].map(|clip| {
                 player.and_then(|ped| native_actions::ammo_enabled(natives, ped, clip))
             });
@@ -828,7 +1492,16 @@ impl NativeMod for Menyoo {
     fn on_key(&self, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
         if !matches!(
             vk,
-            VK_ESCAPE | VK_BACK | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_RETURN
+            VK_ESCAPE
+                | VK_BACK
+                | VK_UP
+                | VK_DOWN
+                | VK_LEFT
+                | VK_RIGHT
+                | VK_TAB
+                | VK_PRIOR
+                | VK_NEXT
+                | VK_RETURN
         ) {
             return false;
         }
@@ -837,8 +1510,12 @@ impl NativeMod for Menyoo {
             return false;
         }
         if down {
-            let count = menu.count(self.entries.len(), self.scripts.len());
-            menu.navigate(vk, repeats != 0, count);
+            if vk == VK_TAB {
+                drop(menu);
+                self.toggle_favorite();
+                return true;
+            }
+            menu.navigate(vk, repeats != 0, &self.catalog, self.scripts.len());
             if !menu.open {
                 menu.close(self.host);
             }
@@ -860,17 +1537,23 @@ impl NativeMod for Menyoo {
         if !menu.open {
             return 0;
         }
+        if pressed & PAD_Y != 0 {
+            drop(menu);
+            self.toggle_favorite();
+            return PAD_NAV_MASK | PAD_PAGING | PAD_Y;
+        }
         for (button, key) in [
             (PAD_B, VK_BACK),
             (PAD_A, VK_RETURN),
             (PAD_DPAD_UP, VK_UP),
             (PAD_DPAD_DOWN, VK_DOWN),
+            (PAD_DPAD_LEFT, VK_LEFT),
+            (PAD_DPAD_RIGHT, VK_RIGHT),
             (PAD_LEFT_SHOULDER, VK_PRIOR),
             (PAD_RIGHT_SHOULDER, VK_NEXT),
         ] {
             if pressed & button != 0 {
-                let count = menu.count(self.entries.len(), self.scripts.len());
-                menu.navigate(key, false, count);
+                menu.navigate(key, false, &self.catalog, self.scripts.len());
                 if !menu.open {
                     menu.close(self.host);
                 }
@@ -885,80 +1568,226 @@ impl NativeMod for Menyoo {
         if !menu.open {
             return;
         }
-        let scale = (screen.width / 720.0).min(screen.height / 420.0).min(2.0);
-        let (x, y, width) = (24.0 * scale, 24.0 * scale, 500.0 * scale);
+        let scale = (screen.width / 720.0)
+            .min(screen.height / 420.0)
+            .clamp(0.65, 2.0);
+        let margin = 24.0 * scale;
+        let x = margin;
+        let y = margin;
+        let width = (screen.width * 0.46)
+            .max(500.0 * scale)
+            .min(screen.width - margin * 2.0);
+        let header_h = 62.0 * scale;
+        let row_h = 30.0 * scale;
+        let footer_h = 64.0 * scale;
         let first = (menu.selected / ROWS) * ROWS;
         let options = menu.page.rows();
-        let count = menu.count(self.entries.len(), self.scripts.len());
+        let spawner = (menu.page == Page::Spawner).then(|| self.catalog.list(menu.spawner_filter));
+        let count = spawner.as_ref().map_or_else(
+            || menu.count(&self.catalog, self.scripts.len()),
+            VehicleList::len,
+        );
         let end = (first + ROWS).min(count);
-        let footer_y = y + (58.0 + 28.0 * (end - first) as f32) * scale;
+        let visible_rows = end.saturating_sub(first).max(1);
+        let footer_y = y + header_h + 6.0 * scale + visible_rows as f32 * row_h;
+        let panel_h = footer_y - y + footer_h;
+
+        let (
+            accent,
+            header_top,
+            header_bottom,
+            selected_fill,
+            text_main,
+            text_muted,
+            badge_on,
+            badge_off,
+            badge_unknown,
+        ) = if self.theme.get() == 1 {
+            (
+                [0.96, 0.78, 0.34, 1.0],
+                [0.42, 0.10, 0.27, 1.0],
+                [0.24, 0.06, 0.16, 1.0],
+                [0.25, 0.10, 0.19, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.86, 0.80, 0.84, 1.0],
+                [0.12, 0.40, 0.22, 1.0],
+                [0.32, 0.28, 0.31, 1.0],
+                [0.42, 0.29, 0.12, 1.0],
+            )
+        } else {
+            (
+                [0.34, 0.62, 1.0, 1.0],
+                [0.16, 0.25, 0.52, 1.0],
+                [0.09, 0.14, 0.30, 1.0],
+                [0.16, 0.24, 0.42, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [0.72, 0.77, 0.88, 1.0],
+                [0.10, 0.38, 0.23, 1.0],
+                [0.25, 0.28, 0.36, 1.0],
+                [0.40, 0.29, 0.12, 1.0],
+            )
+        };
+
+        // A soft shadow and rounded card keep the menu readable over bright and dark scenes.
+        screen.rect(
+            x + 2.0 * scale,
+            y + 4.0 * scale,
+            width,
+            panel_h,
+            [0.0, 0.0, 0.0, 0.38],
+            11.0 * scale,
+        );
         screen.rect(
             x,
             y,
             width,
-            footer_y - y + 54.0 * scale,
-            [0.04, 0.04, 0.06, 0.96],
+            panel_h,
+            [0.055, 0.065, 0.095, 0.97],
+            10.0 * scale,
+        );
+        screen.rect(
+            x + 1.0 * scale,
+            y + 1.0 * scale,
+            width - 2.0 * scale,
+            header_h - 2.0 * scale,
+            header_top,
+            9.0 * scale,
+        );
+        screen.rect(
+            x + 1.0 * scale,
+            y + header_h * 0.55,
+            width - 2.0 * scale,
+            header_h * 0.45 - 1.0 * scale,
+            header_bottom,
             0.0,
         );
-        let header = if self.theme.get() == 1 {
-            [0.40, 0.05, 0.27, 1.0]
-        } else {
-            [0.16, 0.22, 0.45, 1.0]
-        };
-        screen.rect(x, y, width, 54.0 * scale, header, 0.0);
-        screen.push_clip(x, y, width, footer_y - y + 54.0 * scale);
-        let left = x + 12.0 * scale;
-        let text =
-            |y, label: &str, size, color| screen.text(left, y, label, size * scale, color, 0);
-        text(y + 6.0 * scale, "MENYOO", 1.35, [1.0; 4]);
-        text(
-            y + 32.0 * scale,
-            menu.page.title(),
-            0.85,
-            [0.85, 0.89, 1.0, 1.0],
+        screen.outline(
+            x,
+            y,
+            width,
+            panel_h,
+            [accent[0], accent[1], accent[2], 0.42],
+            10.0 * scale,
+            1.2 * scale,
         );
-        if count > ROWS {
-            screen.text(
-                x + width - 48.0 * scale,
-                y + 32.0 * scale,
-                &format!("{}/{}", menu.selected + 1, count),
-                0.85 * scale,
-                [0.85, 0.89, 1.0, 1.0],
-                1,
+        screen.line(
+            x + 1.0 * scale,
+            y + header_h,
+            x + width - 1.0 * scale,
+            y + header_h,
+            [accent[0], accent[1], accent[2], 0.65],
+            1.0 * scale,
+        );
+        screen.line(
+            x + 1.0 * scale,
+            footer_y,
+            x + width - 1.0 * scale,
+            footer_y,
+            [0.55, 0.62, 0.78, 0.30],
+            1.0 * scale,
+        );
+        screen.push_clip(x, y, width, panel_h);
+
+        let left = x + 18.0 * scale;
+        let text = |x, y, label: &str, size, color, align| {
+            screen.text(x, y, label, size * scale, color, align)
+        };
+        text(left, y + 8.0 * scale, "MENYOO", 1.25, [1.0; 4], 0);
+        text(
+            left,
+            y + 34.0 * scale,
+            menu.page.title(),
+            0.78,
+            [0.86, 0.91, 1.0, 1.0],
+            0,
+        );
+        if count > 0 {
+            text(
+                x + width - 18.0 * scale,
+                y + 34.0 * scale,
+                &format!("{} / {}", menu.selected + 1, count),
+                0.78,
+                [0.86, 0.91, 1.0, 1.0],
+                2,
             );
         }
+
         for (row, index) in (first..end).enumerate() {
             let label = match menu.page {
-                Page::Spawner => self.entries[index].label.as_str(),
+                Page::Spawner => spawner
+                    .as_ref()
+                    .and_then(|list| list.entry_index(index))
+                    .map(|entry| self.catalog.entries[entry].label.as_ref())
+                    .unwrap_or(""),
                 Page::Scripts if index == 0 => "Stop Running Script",
                 Page::Scripts => self.scripts[index - 1].name.as_str(),
                 Page::SavedLocations if index == 0 => "Save This Location",
                 Page::SavedLocations => menu.saved_locations[index - 1].name.as_str(),
                 Page::SavedWaypoints if index == 0 => "Save Active Map Pin",
                 Page::SavedWaypoints => menu.saved_locations[index - 1].name.as_str(),
-                Page::WaypointPresets => waypoints::PRESETS[index].0,
-                Page::WeatherPresets => pengvin_kit::WEATHERS[index],
+                Page::WaypointPresets | Page::LandmarkTeleport => waypoints::PRESETS[index].0,
+                Page::Favourites if menu.favorites.is_empty() => {
+                    "No favorites yet - press Tab on a menu option"
+                }
+                Page::Favourites => menu.favorites[index].label,
+                Page::WeatherGroup => {
+                    pengvin_kit::WEATHERS[WEATHER_GROUPS[menu.weather_group].1[index]]
+                }
                 _ => options[index].0,
             };
-            let top = y + (58.0 + 28.0 * row as f32) * scale;
+            let top = y + header_h + 6.0 * scale + row as f32 * row_h;
             let selected = index == menu.selected;
             if selected {
-                screen.rect(x, top, width, 26.0 * scale, [0.89, 0.91, 0.96, 1.0], 0.0);
+                screen.rect(
+                    x + 7.0 * scale,
+                    top + 2.0 * scale,
+                    width - 14.0 * scale,
+                    row_h - 4.0 * scale,
+                    selected_fill,
+                    5.0 * scale,
+                );
+                screen.rect(
+                    x + 7.0 * scale,
+                    top + 5.0 * scale,
+                    3.0 * scale,
+                    row_h - 10.0 * scale,
+                    accent,
+                    1.5 * scale,
+                );
             }
-            let color = if selected {
-                [0.06, 0.08, 0.12, 1.0]
-            } else {
-                [1.0; 4]
-            };
-            text(top + 4.0 * scale, label, 0.95, color);
-            if matches!(options.get(index), Some((_, Item::Page(_)))) {
-                screen.text(
-                    x + width - 24.0 * scale,
-                    top + 4.0 * scale,
+            let color = text_main;
+            text(
+                left + if selected { 5.0 * scale } else { 0.0 },
+                top + 6.0 * scale,
+                label,
+                0.95,
+                color,
+                0,
+            );
+            let right_arrow = matches!(
+                options.get(index),
+                Some((_, Item::Page(_) | Item::SpawnerFilter(_)))
+            );
+            if right_arrow {
+                text(
+                    x + width - 17.0 * scale,
+                    top + 6.0 * scale,
                     ">",
-                    0.95 * scale,
-                    color,
-                    1,
+                    0.95,
+                    if selected { accent } else { text_muted },
+                    2,
+                );
+            }
+            if let Some((_, Item::Selector(selector))) = options.get(index) {
+                let value = menu.selector_value(*selector);
+                let display = format!("< {value} >");
+                text(
+                    x + width - 18.0 * scale,
+                    top + 6.0 * scale,
+                    &display,
+                    0.78,
+                    if selected { accent } else { text_muted },
+                    2,
                 );
             }
             if let Some(value) = options
@@ -966,37 +1795,106 @@ impl NativeMod for Menyoo {
                 .and_then(|(_, item)| menu.toggle_indicator(*item))
             {
                 let (word, fill) = match value {
-                    Some(true) => ("ON", [0.10, 0.35, 0.18, 1.0]),
-                    Some(false) => ("OFF", [0.29, 0.31, 0.37, 1.0]),
-                    None => ("?", [0.35, 0.25, 0.12, 1.0]),
+                    Some(true) => ("ON", badge_on),
+                    Some(false) => ("OFF", badge_off),
+                    None => ("?", badge_unknown),
                 };
                 let badge = x + width - 64.0 * scale;
                 screen.rect(
                     badge,
-                    top + 3.0 * scale,
-                    52.0 * scale,
+                    top + 4.0 * scale,
+                    48.0 * scale,
                     20.0 * scale,
                     fill,
-                    3.0 * scale,
+                    10.0 * scale,
                 );
-                screen.text(
-                    badge + 26.0 * scale,
-                    top + 4.0 * scale,
+                text(
+                    badge + 24.0 * scale,
+                    top + 7.0 * scale,
                     word,
-                    0.85 * scale,
+                    0.68,
                     [1.0; 4],
                     1,
                 );
             }
         }
         text(
-            footer_y + 5.0 * scale,
-            "Enter/A: Select  Backspace/B: Back  Esc: Close",
-            0.8,
-            [0.82, 0.84, 0.9, 1.0],
+            left,
+            footer_y + 10.0 * scale,
+            &menu.status,
+            0.78,
+            [0.94, 0.96, 1.0, 1.0],
+            0,
         );
-        text(footer_y + 27.0 * scale, &menu.status, 0.8, [1.0; 4]);
+        text(
+            left,
+            footer_y + 35.0 * scale,
+            "Enter: Select  L/R: Change  Tab: Pin  Back: Back  Esc: Close",
+            0.68,
+            text_muted,
+            0,
+        );
         screen.pop_clip();
+
+        if let Some(notice) = &menu.notice
+            && Instant::now() < notice.until
+        {
+            let text_scale = 0.78 * scale;
+            let max_width = (width - 30.0 * scale).max(40.0);
+            let lines = wrap_notice(&notice.text, max_width, |text| {
+                screen.measure(text, text_scale).0
+            });
+            let line_h = 20.0 * scale;
+            let padding = 12.0 * scale;
+            let popup_h = padding * 2.0 + line_h * lines.len() as f32;
+            let desired_y = y + panel_h + 8.0 * scale;
+            let popup_y = desired_y.min((screen.height - popup_h - margin).max(margin));
+            screen.rect(
+                x + 2.0 * scale,
+                popup_y + 3.0 * scale,
+                width,
+                popup_h,
+                [0.0, 0.0, 0.0, 0.35],
+                7.0 * scale,
+            );
+            screen.rect(
+                x,
+                popup_y,
+                width,
+                popup_h,
+                [0.075, 0.09, 0.13, 0.97],
+                7.0 * scale,
+            );
+            screen.outline(
+                x,
+                popup_y,
+                width,
+                popup_h,
+                [accent[0], accent[1], accent[2], 0.38],
+                7.0 * scale,
+                1.0 * scale,
+            );
+            screen.rect(
+                x,
+                popup_y + 7.0 * scale,
+                3.0 * scale,
+                (popup_h - 14.0 * scale).max(0.0),
+                accent,
+                1.5 * scale,
+            );
+            screen.push_clip(x, popup_y, width, popup_h);
+            for (index, line) in lines.iter().enumerate() {
+                screen.text(
+                    x + 14.0 * scale,
+                    popup_y + padding + index as f32 * line_h,
+                    line,
+                    text_scale,
+                    [0.94, 0.96, 1.0, 1.0],
+                    0,
+                );
+            }
+            screen.pop_clip();
+        }
     }
 
     fn shutdown(&self) {
@@ -1005,8 +1903,165 @@ impl NativeMod for Menyoo {
             menu.close(self.host);
         }
         drop(menu);
-        self.trainer.lock().unwrap().shutdown(self.host.natives());
+        self.trainer.lock().unwrap().shutdown(self.host);
     }
+}
+
+fn pinnable_item(item: Item) -> bool {
+    matches!(
+        item,
+        Item::Page(_)
+            | Item::Action(_)
+            | Item::SaveWaypoint
+            | Item::ApplySelector(_)
+            | Item::KarmaAction(_)
+            | Item::CashAction(_)
+            | Item::ApplyClock
+    )
+}
+
+fn load_favorites(path: &Path) -> io::Result<Vec<Favorite>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut raw = String::new();
+    file.take(MAX_FAVORITES_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 > MAX_FAVORITES_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "favorites exceed 32 KiB",
+        ));
+    }
+    let mut favorites = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((page_title, label)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(page) = Page::from_title(page_title.trim()) else {
+            continue;
+        };
+        let label = label.trim();
+        let Some(&(label, _)) = page
+            .rows()
+            .iter()
+            .find(|&&(row, item)| row == label && pinnable_item(item))
+        else {
+            continue;
+        };
+        if favorites
+            .iter()
+            .any(|favorite: &Favorite| favorite.page == page && favorite.label == label)
+        {
+            continue;
+        }
+        favorites.push(Favorite { page, label });
+        if favorites.len() >= MAX_FAVORITES {
+            break;
+        }
+    }
+    Ok(favorites)
+}
+
+fn save_favorites(path: &Path, favorites: impl Iterator<Item = Favorite>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut text = String::from("# Menyoo for PengVIn Favourites (page<TAB>row)\n");
+    for favorite in favorites {
+        text.push_str(favorite.page.title());
+        text.push('\t');
+        text.push_str(favorite.label);
+        text.push('\n');
+    }
+
+    let temporary = path.with_extension("tsv.tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let saved = written.and_then(|()| fs::rename(&temporary, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    saved
+}
+
+fn format_money(amount: i64) -> String {
+    let digits = amount.unsigned_abs().to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    if amount < 0 {
+        format!("-${grouped}")
+    } else {
+        format!("${grouped}")
+    }
+}
+
+fn wrap_notice(text: &str, max_width: f32, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
+    const MAX_LINES: usize = 5;
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    'wrap: {
+        for word in text.split_whitespace() {
+            if current.is_empty() {
+                if measure(word) <= max_width {
+                    current.push_str(word);
+                    continue;
+                }
+            } else {
+                let candidate = format!("{current} {word}");
+                if measure(&candidate) <= max_width {
+                    current = candidate;
+                    continue;
+                }
+                lines.push(std::mem::take(&mut current));
+                if lines.len() == MAX_LINES {
+                    break 'wrap;
+                }
+            }
+            for ch in word.chars() {
+                let previous_len = current.len();
+                current.push(ch);
+                if measure(&current) > max_width && previous_len != 0 {
+                    current.truncate(previous_len);
+                    lines.push(std::mem::take(&mut current));
+                    if lines.len() == MAX_LINES {
+                        break 'wrap;
+                    }
+                    current.push(ch);
+                }
+            }
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+        return lines;
+    }
+
+    let last = lines
+        .last_mut()
+        .expect("overflow after five complete lines");
+    last.push_str("...");
+    while last.len() > 3 && measure(last) > max_width {
+        last.truncate(last.len() - 3);
+        last.pop();
+        last.push_str("...");
+    }
+    lines
 }
 
 declare_mod!(Menyoo);
@@ -1026,13 +2081,13 @@ mod tests {
             let scripts = Path::new(host.data_dir()).join("scripts");
             std::fs::create_dir_all(&scripts).unwrap();
             std::fs::write(
-                scripts.join("Evening.ms"),
-                "set_time 18:30\nwait 300\nset_time 23:15\n",
+                scripts.join("Travel.ms"),
+                "teleport 3000 4000 0\nset_time 12:00\n",
             )
             .unwrap();
             std::fs::write(
-                scripts.join("Travel.ms"),
-                "teleport 3000 4000 0\nset_time 12:00\n",
+                scripts.join("Evening.ms"),
+                "set_time 18:30\nwait 300\nset_time 23:15\nnotify Evening notice\n",
             )
             .unwrap();
             std::fs::write(
@@ -1059,13 +2114,22 @@ mod tests {
     #[test]
     fn installed_macro_starts_from_menu_and_stop_cancels_the_rest() {
         let title = Title::start::<MenyooWithMacro>();
-        for vk in [VK_F7, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
+        let draw = title.draw();
+        let rows: Vec<_> = draw
+            .texts()
+            .iter()
+            .copied()
+            .filter(|text| matches!(*text, "Evening" | "Travel"))
+            .collect();
+        assert_eq!(rows, ["Evening", "Travel"]);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
         assert_eq!(title.world().clock, [18, 30, 0]);
         title.wait(150);
         assert_eq!(title.world().clock, [18, 30, 0]);
-        title.press(VK_UP);
         title.press(VK_RETURN);
         title.wait(450);
         assert_eq!(title.world().clock, [18, 30, 0]);
@@ -1081,7 +2145,7 @@ mod tests {
         ] {
             title.press(vk);
         }
-        assert_eq!(title.world().player.position, [12.0, 34.0, 10.5]);
+        assert_eq!(title.world().player.position, [12.0, 34.0, 9.0]);
         title.press(VK_UP);
         title.press(VK_RETURN);
         let host = title.host();
@@ -1090,13 +2154,337 @@ mod tests {
         assert!(stored.starts_with("[favourites]\nOld Pier = 12, 34, 9\n"));
         let places = locations::load(&path).unwrap();
         assert_eq!(places[1].name, "Saved Location 1");
-        assert_eq!(places[1].pos, Vec3::new(12.0, 34.0, 10.5));
+        assert_eq!(places[1].pos, Vec3::new(12.0, 34.0, 9.0));
     }
 
     fn open_spawner(title: &Title) {
+        for vk in [
+            VK_F7, VK_DOWN, VK_RETURN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN,
+            VK_DOWN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+    }
+
+    #[test]
+    fn spawner_folders_group_stock_vehicles_by_class() {
+        let title = Title::start::<Menyoo>();
         for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Vehicle Categories"));
+        assert!(draw.texts().contains(&"Cars & Trucks"));
+        assert!(draw.texts().contains(&"Bikes & Off-Road"));
+        assert!(draw.texts().contains(&"Aircraft & Boats"));
+        assert!(draw.texts().contains(&"Special & Saved"));
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Sports Classics"));
+        assert!(draw.texts().contains(&"Trucks & Utility"));
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Vehicle Spawner"));
+        assert!(draw.texts().contains(&VEHICLES[6].name));
+        assert!(!draw.texts().contains(&VEHICLES[0].name));
+        title.press(VK_BACK);
+        title.press(VK_BACK);
+        title.press(VK_DOWN);
+        title.press(VK_DOWN);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Emergency & Military"));
+        assert!(draw.texts().contains(&"Saved Vehicles"));
+        assert!(draw.texts().contains(&"All Vehicles"));
+    }
+
+    #[test]
+    fn empty_spawner_filters_ignore_navigation_and_spawn() {
+        let title = Title::start::<Menyoo>();
+        title.world().ground = Some(0.0);
+        for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        for vk in [VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        for vk in [VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT, VK_RETURN] {
+            title.press(vk);
+        }
+        for button in [
+            PAD_DPAD_UP,
+            PAD_DPAD_DOWN,
+            PAD_LEFT_SHOULDER,
+            PAD_RIGHT_SHOULDER,
+            PAD_A,
+        ] {
+            title.press_pad(button);
+        }
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Vehicle Spawner"));
+        assert!(draw.texts().iter().all(|text| !text.contains(" / ")));
+        assert!(title.take_sent().is_empty());
+        title.press_pad(PAD_B);
+        assert!(title.draw().texts().contains(&"Special & Saved"));
+        for vk in [VK_DOWN, VK_RETURN, VK_BACK, VK_DOWN, VK_RETURN, VK_ESCAPE] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().is_empty());
+    }
+
+    fn open_aircraft_filter(title: &Title, row: usize) {
+        for vk in [
+            VK_F7, VK_DOWN, VK_RETURN, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        for _ in 0..row {
+            title.press(VK_DOWN);
+        }
+        title.press(VK_RETURN);
+    }
+
+    #[test]
+    fn spawner_places_aircraft_on_level_ground_with_room() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        const WATER: &str = "0x5D9D3FC0230C96F5";
+        for (row, category) in [
+            (1, VehicleCategory::Helicopters),
+            (2, VehicleCategory::Planes),
+        ] {
+            let model = VEHICLES.iter().find(|v| v.category == category).unwrap();
+            let title = Title::start::<Menyoo>();
+            title.world().player.position = [100.0, 200.0, 11.0];
+            title.world().ground = Some(10.0);
+            let wet = Arc::new(AtomicBool::new(true));
+            let read = Arc::clone(&wet);
+            title.answer(WATER, move |args| {
+                assert_eq!(args.len(), 3);
+                if !read.load(Relaxed) {
+                    return [0];
+                }
+                // SAFETY: the spawn probe supplied the live output cell for this fake native.
+                unsafe { (args[2] as *mut f32).write(11.0) };
+                [1]
+            });
+            title.answer("0x2FAB58182347222A", move |args| {
+                assert_eq!(args[0], model.key);
+                // SAFETY: both pointers are the native's writable aligned vector outputs.
+                unsafe {
+                    (args[1] as *mut [f32; 4]).write([-5.0, -15.0, -1.0, 0.0]);
+                    (args[2] as *mut [f32; 4]).write([5.0, 15.0, 1.0, 0.0]);
+                }
+                []
+            });
+            open_aircraft_filter(&title, row);
+            assert!(title.draw().texts().contains(&model.name));
+            title.press(VK_RETURN);
+            assert!(title.take_sent().is_empty());
+            assert!(
+                title
+                    .draw()
+                    .texts()
+                    .contains(&"Face a wide, level stretch of dry ground for the aircraft")
+            );
+            wet.store(false, Relaxed);
+            title.answer("0x9CE61954D5D63565", |args| {
+                let x = f32::from_bits(args[0] as u32);
+                let height = if x == 105.0 { 12.0 } else { 10.0 };
+                // SAFETY: the SDK ground query supplied a writable height output.
+                unsafe { (args[2] as *mut f32).write(height) };
+                [1]
+            });
+            title.press(VK_RETURN);
+            assert!(title.take_sent().is_empty());
+            title.answer("0x9CE61954D5D63565", |args| {
+                // SAFETY: the SDK ground query supplied a writable height output.
+                unsafe { (args[2] as *mut f32).write(10.0) };
+                [1]
+            });
+            title.press(VK_RETURN);
+            assert_eq!(
+                title.take_sent(),
+                [(SPAWN.into(), format!("{} 100 220 11 0", model.key))]
+            );
+        }
+    }
+
+    #[test]
+    fn spawner_requires_open_water_for_boats() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let model = VEHICLES
+            .iter()
+            .find(|v| v.category == VehicleCategory::Boats)
+            .unwrap();
+        let title = Title::start::<Menyoo>();
+        title.world().player.position = [100.0, 200.0, 11.0];
+        title.world().ground = Some(7.0);
+        let surface = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&surface);
+        title.answer("0x5D9D3FC0230C96F5", move |args| {
+            assert_eq!(args.len(), 3);
+            assert_eq!(f32::from_bits(args[0] as u32), 100.0);
+            let y = f32::from_bits((args[0] >> 32) as u32);
+            let height = read.load(Relaxed);
+            if y < 218.0 || height == 0 {
+                return [0];
+            }
+            // SAFETY: the spawn probe supplied the live output cell for this fake native.
+            unsafe { (args[2] as *mut f32).write(f32::from_bits(height as u32)) };
+            [1]
+        });
+        open_aircraft_filter(&title, 0);
+        assert!(title.draw().texts().contains(&model.name));
+        title.press(VK_RETURN);
+        assert!(title.take_sent().is_empty());
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Face open water from shore or a dock")
+        );
+        surface.store(u64::from(7.2_f32.to_bits()), Relaxed);
+        title.press(VK_RETURN);
+        assert!(title.take_sent().is_empty());
+        surface.store(u64::from(8.0_f32.to_bits()), Relaxed);
+        title.press(VK_RETURN);
+        assert_eq!(
+            title.take_sent(),
+            [(SPAWN.into(), format!("{} 100 218 8.3 0", model.key))]
+        );
+    }
+
+    #[test]
+    fn spawner_places_trailers_and_checks_track_before_rail_requests() {
+        for (model, rail, distance) in [("traileradvert", false, 12), ("train", true, 18)] {
+            let title = Title::start::<Menyoo>();
+            title.world().player.position = [100.0, 200.0, 11.0];
+            title.world().ground = Some(10.0);
+            title.answer("0x4B42F2AA7A8534F5", |_| [0]);
+            for vk in [
+                VK_F7, VK_DOWN, VK_RETURN, VK_RETURN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN,
+                VK_RETURN,
+            ] {
+                title.press(vk);
+            }
+            let model = pengvin_kit::pengvin_mod::vehicles::vehicle_by_model(model).unwrap();
+            let offset = VEHICLES
+                .iter()
+                .filter(|v| {
+                    matches!(
+                        v.category,
+                        VehicleCategory::Bicycles | VehicleCategory::TrailersTrains
+                    )
+                })
+                .position(|v| v.key == model.key)
+                .unwrap();
+            for _ in 0..offset {
+                title.press(VK_DOWN);
+            }
+            assert!(title.draw().texts().contains(&model.name));
+            if rail {
+                title.press(VK_RETURN);
+                assert!(title.take_sent().is_empty());
+                assert!(
+                    title
+                        .draw()
+                        .texts()
+                        .contains(&"Stand on a clear straight track and face along the rails")
+                );
+                title.answer("0x4B42F2AA7A8534F5", |args| {
+                    assert_eq!(args, pengvin_test::PLAYER);
+                    [1]
+                });
+            }
+            title.press(VK_RETURN);
+            assert_eq!(
+                title.take_sent(),
+                [(
+                    SPAWN.into(),
+                    format!("{} 100 {} 10.3 0", model.key, 200 + distance)
+                )]
+            );
+            assert!(title.calls("0x61E3F9C208A4F29D").is_empty());
+        }
+    }
+
+    struct MenyooWithPresets(Menyoo);
+
+    impl NativeMod for MenyooWithPresets {
+        const HAS_OVERLAY: bool = true;
+        const HAS_KEY_LISTENER: bool = true;
+
+        fn init(host: Host) -> Result<Self, String> {
+            let dir = Path::new(host.data_dir()).join("Vehicles");
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in ["Zebra", "Alpha"] {
+                std::fs::write(
+                    dir.join(format!("{name}.json")),
+                    format!(
+                        r#"{{"name":"{name}","model_name":"banshee","hash64":"0x4892be1f9e76de37"}}"#
+                    ),
+                )
+                .unwrap();
+            }
+            Menyoo::init(host).map(Self)
+        }
+
+        fn tick(&self, frame: u32, dt: f64, ready: bool) {
+            self.0.tick(frame, dt, ready);
+        }
+
+        fn on_key(&self, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
+            self.0.on_key(vk, down, repeats, modifiers)
+        }
+
+        fn overlay(&self, screen: &Overlay) {
+            self.0.overlay(screen);
+        }
+    }
+
+    #[test]
+    fn preset_catalog_order_matches_spawn_selection() {
+        let title = Title::start::<MenyooWithPresets>();
+        title.world().player.position = [100.0, 200.0, 11.0];
+        title.world().ground = Some(10.0);
+        let preset_rows = |title: &Title| {
+            let draw = title.draw();
+            let texts = draw.texts();
+            let alpha = texts
+                .iter()
+                .position(|&text| text == "Alpha [Bravado Banshee]");
+            let zebra = texts
+                .iter()
+                .position(|&text| text == "Zebra [Bravado Banshee]");
+            assert_eq!(zebra.unwrap(), alpha.unwrap() + 1);
+            assert_eq!(texts[alpha.unwrap() - 1].split(" / ").next(), Some("1"));
+        };
+        open_spawner(&title);
+        preset_rows(&title);
+        assert!(title.draw().texts().contains(&VEHICLES[0].name));
+        for vk in [VK_BACK, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        preset_rows(&title);
+        assert!(title.draw().texts().contains(&"1 / 2"));
+        for vk in [VK_BACK, VK_BACK, VK_DOWN, VK_RETURN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        preset_rows(&title);
+        for vk in [
+            VK_BACK, VK_BACK, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN, VK_NEXT,
+        ] {
+            title.press(vk);
+        }
+        let stock = &VEHICLES[ROWS - 2];
+        assert!(title.draw().texts().contains(&stock.name));
+        title.press(VK_RETURN);
+        assert_eq!(
+            title.take_sent(),
+            [(SPAWN.into(), format!("{} 100 206 10.3 0", stock.key))],
+        );
     }
 
     #[test]
@@ -1175,6 +2563,76 @@ mod tests {
         );
         title.press(VK_ESCAPE);
         assert!(title.draw().texts().is_empty());
+    }
+
+    #[test]
+    fn notice_wrapping_preserves_five_lines_and_bounds_overflow() {
+        let width = |text: &str| text.chars().count() as f32;
+        let exact = "abcd efgh ijkl mnop qrst";
+        assert_eq!(
+            wrap_notice(exact, 4.0, width),
+            ["abcd", "efgh", "ijkl", "mnop", "qrst"]
+        );
+        assert_eq!(
+            wrap_notice("abcd efgh ijkl mnop qrst uvw", 4.0, width),
+            ["abcd", "efgh", "ijkl", "mnop", "q..."]
+        );
+
+        let word = "é".repeat(4_096);
+        let mut full_words = 0;
+        let mut scalar_candidates = 0;
+        let lines = wrap_notice(&word, 4.0, |text| {
+            if text == word {
+                full_words += 1;
+            } else if !text.ends_with("...") {
+                scalar_candidates += 1;
+            }
+            width(text)
+        });
+        assert_eq!(lines, ["éééé", "éééé", "éééé", "éééé", "é..."]);
+        assert_eq!((full_words, scalar_candidates), (1, 21));
+        assert_eq!(wrap_notice("abcde fg", 4.0, width), ["abcd", "e fg"]);
+        assert_eq!(wrap_notice("ab cd e", 4.0, width), ["ab", "cd e"]);
+        assert_eq!(
+            wrap_notice(
+                "ab cd e",
+                4.0,
+                |text| text.chars().filter(|c| *c != ' ').count() as f32
+            ),
+            ["ab cd", "e"]
+        );
+    }
+
+    #[test]
+    fn notice_expires_while_menu_is_closed() {
+        let until = Instant::now();
+        let mut menu = Menu {
+            notice: Some(Notice {
+                text: "Evening notice".into(),
+                until,
+            }),
+            ..Menu::default()
+        };
+        assert!(!menu.open);
+        menu.expire_notice(until - Duration::from_millis(1));
+        assert!(menu.notice.is_some());
+        menu.expire_notice(until);
+        assert!(menu.notice.is_none());
+
+        let title = Title::start::<MenyooWithMacro>();
+        for vk in [
+            VK_F7, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN, VK_ESCAPE,
+        ] {
+            title.press(vk);
+        }
+        title.wait(450);
+        assert!(title.draw().texts().is_empty());
+        title.press(VK_F7);
+        for (width, height) in [(1920, 1080), (640, 360)] {
+            let draw = title.draw_at(width, height);
+            assert!(draw.texts().contains(&"Evening notice"));
+            assert!(draw.outside().is_empty());
+        }
     }
 
     #[test]
@@ -1297,7 +2755,7 @@ mod tests {
         });
         for vk in [
             VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP,
-            VK_UP, VK_RETURN,
+            VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1305,6 +2763,7 @@ mod tests {
         assert!(title.draw().texts().contains(&"ON"));
         title.press(VK_RETURN);
         assert_eq!([drowns[0].load(Relaxed), drowns[1].load(Relaxed)], [1, 1]);
+        title.press(VK_DOWN);
         title.press(VK_DOWN);
         title.press(VK_RETURN);
         assert!(title.draw().texts().contains(&"Ragdoll requested"));
@@ -1334,7 +2793,7 @@ mod tests {
         title.answer("0x376D4AEC811ACEE7", |_| [0]);
         for vk in [
             VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP,
-            VK_UP, VK_UP, VK_UP, VK_RETURN,
+            VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1377,7 +2836,8 @@ mod tests {
             []
         });
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RIGHT, VK_RIGHT,
+            VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_RIGHT, VK_DOWN, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1391,17 +2851,12 @@ mod tests {
                 .texts()
                 .contains(&"Wanted level set to 6 stars")
         );
-        title.press(VK_BACK);
-        title.press(VK_UP);
-        title.press(VK_UP);
-        title.press(VK_UP);
-        title.press(VK_RETURN);
-        title.press(VK_DOWN);
-        title.press(VK_DOWN);
-        title.press(VK_DOWN);
-        title.press(VK_RETURN);
-        title.press(VK_UP);
-        title.press(VK_RETURN);
+        for vk in [
+            VK_BACK, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN,
+            VK_RETURN,
+        ] {
+            title.press(vk);
+        }
         assert_eq!(title.calls("0x88C97E5E37D82C5F").len(), 1);
         assert!(
             title
@@ -1429,7 +2884,8 @@ mod tests {
             []
         });
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RIGHT, VK_DOWN,
+            VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1499,53 +2955,51 @@ mod tests {
     }
 
     #[test]
-    fn wipe_heat_holds_then_restores_the_existing_cap_and_retries_reacquisition() {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        let title = Title::builder()
-            .host(|host| host.title_timestamp = 1_794_606_036)
-            .start::<Menyoo>();
-        let cap = Arc::new(AtomicU64::new(4));
-        let read = Arc::clone(&cap);
-        let write = Arc::clone(&cap);
-        title.answer("0x1D4867B52FB3052E", move |_| [read.load(Relaxed)]);
-        title.answer("0x11DC91E6D75B42D3", move |args| {
-            write.store(args[0], Relaxed);
-            []
-        });
-        title.world().player.wanted_level = 3;
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
+    fn exact_and_high_altitude_teleports_do_not_wait_for_ground() {
+        let title = Title::start::<Menyoo>();
+        title.world().ground = None;
+        title.world().waypoint = Some([1520.0, -1420.0, 10.0]);
+        for vk in [VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        assert!(
-            title
-                .draw()
-                .texts()
-                .contains(&"Clearing pursuit and heat...")
-        );
-        assert_eq!(title.world().player.wanted_level, 0);
-        assert_eq!(cap.load(Relaxed), 0);
-        title.world().player.wanted_level = 2;
-        title.frame();
-        assert_eq!(title.world().player.wanted_level, 0);
-        title.wait(1100);
-        assert_eq!(cap.load(Relaxed), 4);
-        title.world().player.wanted_level = 1;
-        title.frame();
-        assert_eq!(cap.load(Relaxed), 0);
-        title.wait(1100);
-        assert_eq!(cap.load(Relaxed), 4);
-        title.world().player.wanted_level = 1;
-        title.frame();
-        assert!(
-            title
-                .draw()
-                .texts()
-                .contains(&"Police reacquired you; break line of sight and retry")
-        );
-        assert_eq!(
-            title.calls("0x11DC91E6D75B42D3"),
-            [vec![0], vec![4], vec![0], vec![4]]
-        );
+        assert_eq!(title.world().player.position, [1520.0, -1420.0, 10.0]);
+        drop(title);
+
+        let title = Title::start::<Menyoo>();
+        title.world().ground = None;
+        for vk in [
+            VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        let index = waypoints::PRESETS
+            .iter()
+            .position(|(name, _)| *name == "Ocean Beach Skydive (1200m)")
+            .unwrap();
+        for _ in 0..index {
+            title.press(VK_DOWN);
+        }
+        title.press(VK_RETURN);
+        assert_eq!(title.world().player.position[2], 1200.0);
+    }
+
+    #[test]
+    fn waypoint_teleport_moves_the_current_vehicle() {
+        let title = Title::start::<Menyoo>();
+        title.world().vehicle = Some(pengvin_test::Vehicle::default());
+        title.world().vehicle.as_mut().unwrap().body.position = [10.0, 20.0, 1.0];
+        title.world().vehicle.as_mut().unwrap().body.heading = 0.5;
+        title.world().waypoint = Some([120.0, 240.0, 0.0]);
+        title.world().ground = Some(18.0);
+        title.answer("0xD1F0E9882BD42914", |_| [1]);
+        for vk in [VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        let world = title.world();
+        let vehicle = world.vehicle.as_ref().unwrap();
+        assert_eq!(vehicle.position, [120.0, 240.0, 18.5]);
+        assert_eq!(vehicle.velocity, [0.0, 0.0, -0.8]);
+        assert_eq!(vehicle.heading, 0.5);
     }
 
     #[test]
@@ -1561,64 +3015,46 @@ mod tests {
         assert_eq!(title.world().player.position, [12.0, 34.0, 19.5]);
     }
 
-    fn scene_fixture(title: &Title) -> Arc<std::sync::atomic::AtomicBool> {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-        let active = Arc::new(AtomicBool::new(false));
-        let query = Arc::clone(&active);
-        title.answer("0x3888A0D530BA20AF", move |_| [query.load(Relaxed).into()]);
-        let start = Arc::clone(&active);
-        title.answer("0x40D0E830AEC0755A", move |args| {
-            assert_eq!(f32::from_bits(args[0] as u32), 3000.0);
-            assert_eq!(f32::from_bits((args[0] >> 32) as u32), 4000.0);
-            start.store(true, Relaxed);
-            [1]
-        });
-        title.answer("0x9D5FCC36F5C8DF0E", |_| []);
-        let stop = Arc::clone(&active);
-        title.answer("0x63C1863CA574FEE6", move |_| {
-            stop.store(false, Relaxed);
+    fn teleport_fixture(title: &Title) -> Arc<std::sync::atomic::AtomicU64> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let collisions = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&collisions);
+        title.answer("0x9D5FCC36F5C8DF0E", move |_| {
+            count.fetch_add(1, Relaxed);
             []
         });
         title.world().waypoint = Some([3000.0, 4000.0, 0.0]);
         title.world().ground = None;
-        active
+        collisions
     }
 
     #[test]
     fn distant_teleport_preserves_origin_until_collision_is_ready() {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::atomic::Ordering::Relaxed;
         let title = Title::start::<Menyoo>();
-        let active = scene_fixture(&title);
-        let ready = Arc::new(AtomicBool::new(false));
-        let query = Arc::clone(&ready);
-        title.answer("0xA3F8F868F6F608E4", move |_| [query.load(Relaxed).into()]);
+        let collisions = teleport_fixture(&title);
         let from = title.world().player.position;
         for vk in [VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        assert!(active.load(Relaxed));
+        assert!(collisions.load(Relaxed) > 0);
         assert_eq!(title.world().player.position, from);
         title.world().ground = Some(17.0);
-        title.frame();
-        assert_eq!(title.world().player.position, from);
-        ready.store(true, Relaxed);
-        title.frame();
+        title.wait(120);
         assert_eq!(title.world().player.position, [3000.0, 4000.0, 17.5]);
-        assert!(!active.load(Relaxed));
     }
 
     #[test]
-    fn failed_distant_teleport_stops_its_scene_and_keeps_origin() {
+    fn failed_distant_teleport_keeps_origin_after_short_timeout() {
         use std::sync::atomic::Ordering::Relaxed;
         let title = Title::start::<Menyoo>();
-        let active = scene_fixture(&title);
-        title.answer("0xA3F8F868F6F608E4", |_| [0]);
+        let collisions = teleport_fixture(&title);
         let from = title.world().player.position;
         for vk in [VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        title.wait(8100);
-        assert!(!active.load(Relaxed));
+        title.wait(3100);
+        assert!(collisions.load(Relaxed) >= 2);
         assert_eq!(title.world().player.position, from);
         assert!(
             title
@@ -1632,18 +3068,16 @@ mod tests {
     fn manual_teleport_timeout_leaves_the_running_macro_intact() {
         use std::sync::atomic::Ordering::Relaxed;
         let title = Title::start::<MenyooWithMacro>();
-        let active = scene_fixture(&title);
-        title.answer("0xA3F8F868F6F608E4", |_| [0]);
+        let collisions = teleport_fixture(&title);
         let from = title.world().player.position;
-        for vk in [VK_F7, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
             title.press(vk);
         }
         for vk in [VK_BACK, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        assert!(active.load(Relaxed));
-        title.wait(8100);
-        assert!(!active.load(Relaxed));
+        assert!(collisions.load(Relaxed) > 0);
+        title.wait(3100);
         assert_eq!(title.world().player.position, from);
         title.wait(400);
         assert_eq!(title.world().clock, [23, 15, 0]);
@@ -1651,27 +3085,21 @@ mod tests {
 
     #[test]
     fn stopping_or_replacing_a_macro_cancels_its_pending_teleport() {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::atomic::Ordering::Relaxed;
         for replace in [false, true] {
             let title = Title::start::<MenyooWithMacro>();
-            let active = scene_fixture(&title);
-            let ready = Arc::new(AtomicBool::new(false));
-            let query = Arc::clone(&ready);
-            title.answer("0xA3F8F868F6F608E4", move |_| [query.load(Relaxed).into()]);
+            let collisions = teleport_fixture(&title);
             let from = title.world().player.position;
-            for vk in [VK_F7, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN] {
+            for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN] {
                 title.press(vk);
             }
-            assert!(active.load(Relaxed));
-            title.press(VK_UP);
-            if !replace {
-                title.press(VK_UP);
+            assert!(collisions.load(Relaxed) > 0);
+            if replace {
+                title.press(VK_DOWN);
             }
             title.world().ground = Some(17.0);
-            ready.store(true, Relaxed);
             title.press(VK_RETURN);
             title.wait(400);
-            assert!(!active.load(Relaxed));
             assert_eq!(title.world().player.position, from);
             if replace {
                 assert_eq!(title.world().clock, [23, 15, 0]);
@@ -1725,6 +3153,65 @@ mod tests {
     }
 
     #[test]
+    fn observed_badges_refresh_only_on_relevant_pages() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        const CLOCK: &str = "0xE140157F368C1995";
+        const PLAYER_PED: &str = "PLAYER::PLAYER_PED_ID";
+        let title = Title::start::<Menyoo>();
+        let paused = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&paused);
+        title.answer(CLOCK, move |_| [read.load(Relaxed)]);
+        let write = Arc::clone(&paused);
+        title.answer("0x6D40C881B2E5A6F3", move |args| {
+            write.store(args[0], Relaxed);
+            []
+        });
+        for vk in [VK_F7, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"World"));
+        assert!(title.calls(CLOCK).is_empty());
+        for vk in [VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"Weather"));
+        assert!(title.calls(CLOCK).is_empty());
+        for vk in [VK_UP, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"Weather Presets"));
+        assert!(title.calls(CLOCK).is_empty());
+        for vk in [VK_BACK, VK_BACK, VK_BACK, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"Time"));
+        assert!(title.draw().texts().contains(&"OFF"));
+        assert_eq!(title.calls(CLOCK).len(), 1);
+        assert!(title.calls(PLAYER_PED).is_empty());
+
+        title.press(VK_UP);
+        let before_action = title.calls(CLOCK).len();
+        title.press(VK_RETURN);
+        assert_eq!(title.calls(CLOCK).len(), before_action + 2);
+        assert_eq!(paused.load(Relaxed), 1);
+        assert!(title.draw().texts().contains(&"ON"));
+
+        paused.store(0, Relaxed);
+        title.frame();
+        assert!(title.draw().texts().contains(&"OFF"));
+        let before_unavailable = title.calls(CLOCK).len();
+        title.world().loaded = false;
+        title.frame();
+        assert_eq!(title.calls(CLOCK).len(), before_unavailable);
+        assert!(title.draw().texts().contains(&"?"));
+        paused.store(1, Relaxed);
+        title.world().loaded = true;
+        title.frame();
+        assert_eq!(title.calls(CLOCK).len(), before_unavailable + 1);
+        assert!(title.draw().texts().contains(&"ON"));
+    }
+
+    #[test]
     fn clock_freeze_follows_live_state_and_resumes() {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let title = Title::start::<Menyoo>();
@@ -1736,7 +3223,9 @@ mod tests {
             live.store(args[0], Relaxed);
             []
         });
-        for vk in [VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP] {
+        for vk in [
+            VK_F7, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_UP,
+        ] {
             title.press(vk);
         }
         assert!(title.draw().texts().contains(&"ON"));
@@ -1832,6 +3321,41 @@ mod tests {
         title.press(VK_RETURN);
         assert_eq!(can_burst.load(Relaxed), 1);
         assert!(title.draw().texts().contains(&"OFF"));
+
+        let door_reads = title.calls("0xB0DB962C379802EB").len();
+        let tire_reads = title.calls("0x04A118052839F2CC").len();
+        title.world().vehicle = None;
+        title.frame();
+        assert!(title.draw().texts().contains(&"?"));
+        title.press(VK_PRIOR);
+        assert!(title.draw().texts().contains(&"Toggle Door Locks"));
+        assert!(title.draw().texts().contains(&"?"));
+        assert_eq!(title.calls("0xB0DB962C379802EB").len(), door_reads);
+        assert_eq!(title.calls("0x04A118052839F2CC").len(), tire_reads);
+
+        let replacement = [pengvin_test::VEHICLE[0] + 1, pengvin_test::VEHICLE[1]];
+        title.answer("0xE5D157829F6B52FE", move |_| replacement);
+        title.answer("0xB0DB962C379802EB", move |args| {
+            assert_eq!(args, replacement);
+            [2]
+        });
+        title.answer("0x04A118052839F2CC", move |args| {
+            assert_eq!(args, replacement);
+            [0]
+        });
+        title.frame();
+        assert_eq!(
+            title.calls("0xB0DB962C379802EB")[door_reads..],
+            [replacement]
+        );
+        assert_eq!(
+            title.calls("0x04A118052839F2CC")[tire_reads..],
+            [replacement]
+        );
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_NEXT);
+        assert!(title.draw().texts().contains(&"Toggle Bulletproof Tires"));
+        assert!(title.draw().texts().contains(&"ON"));
     }
 
     #[test]
@@ -1839,14 +3363,16 @@ mod tests {
         let title = Title::start::<Menyoo>();
         title.answer("0xE140157F368C1995", |_| [0]);
         for vk in [
-            VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_RETURN, VK_UP, VK_RETURN,
+            VK_F7, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN, VK_UP, VK_RETURN,
+            VK_UP, VK_RETURN, VK_RETURN,
         ] {
             title.press(vk);
         }
         assert!(title.world().weather_is("sandstorm"));
         assert!(title.world().weather_is_kept);
         title.press(VK_BACK);
-        title.press(VK_NEXT);
+        title.press(VK_BACK);
+        title.press(VK_UP);
         title.press(VK_RETURN);
         assert!(!title.world().weather_is_kept);
     }
@@ -1856,14 +3382,18 @@ mod tests {
         let title = Title::start::<Menyoo>();
         title.answer("0xE140157F368C1995", |_| [0]);
         for vk in [
-            VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_NEXT, VK_RETURN,
+            VK_F7, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN,
+            VK_RETURN,
         ] {
             title.press(vk);
         }
         assert_eq!(title.world().clock, [6, 0, 0]);
         assert!(!title.world().weather_is_kept);
-        title.press(VK_UP);
-        title.press(VK_RETURN);
+        for vk in [
+            VK_BACK, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
         assert!(title.world().weather_is("am_rain"));
         assert!(title.world().weather_is_kept);
         title.press(VK_DOWN);
@@ -1986,7 +3516,7 @@ mod tests {
             []
         });
         title.answer("0xA4B340BDB0255DE6", |_| [0]);
-        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+        for vk in [VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
             title.press(vk);
         }
         assert_eq!(state.load(Relaxed), 1);
@@ -2021,6 +3551,23 @@ mod tests {
             state.store(1, Relaxed);
             []
         });
+        title.answer("0x95BE623A0D24F67E", |_| [0, 0]);
+        title.answer("0xA44F6468DBED263F", |_| [0, 0]);
+        for flag in [
+            "0xB68DFF497791C813",
+            "0x0E3B205C046D5EFD",
+            "0xFF5F4068312543A6",
+            "0xA7E3A4AAB81B1688",
+            "0xB74019DCAC1734B0",
+            "0x0A8CF4A1EE838F2E",
+            "0x901064EEAAD847DB",
+            "0x0D0FF113D58B1E2A",
+            "0xD3F03E97A81BA832",
+            "0xE890D75D3AD79003",
+            "0xD464F8E521B3E7B4",
+        ] {
+            title.answer(flag, |_| [0]);
+        }
         title.answer("0xA95AB1D54ED7C88F", |_| []);
         title.answer("0x16F545DA2066C11A", |_| []);
         let original: Vec<(u32, bool)> = native_actions::NO_HIT_REACTIONS_FLAGS
@@ -2073,8 +3620,8 @@ mod tests {
         title.press(VK_RETURN);
         assert_eq!(
             move_rate.load(Relaxed),
-            u64::from(1.5_f32.to_bits()),
-            "Fast Run should set a 1.5x move rate"
+            u64::from(1.15_f32.to_bits()),
+            "Fast Run should apply the title's maximum move-rate override"
         );
         assert!(title.draw().texts().contains(&"ON"));
         title.world().player.swimming = true;
@@ -2082,8 +3629,8 @@ mod tests {
         title.press(VK_RETURN);
         assert_eq!(
             move_rate.load(Relaxed),
-            u64::from(1.6_f32.to_bits()),
-            "Fast Swim should set a 1.6x move rate while swimming"
+            u64::from(1.15_f32.to_bits()),
+            "Fast Swim should use the override while scaling velocity"
         );
         title.press(VK_RETURN);
         assert_eq!(cleared.load(Relaxed), 1);
@@ -2178,6 +3725,61 @@ mod tests {
     }
 
     #[test]
+    fn fast_run_pushes_relative_force_and_fast_swim_scales_velocity() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        title.answer("0x5AF5C62EF7A407F0", |_| []);
+        title.answer("0xA61F8F084BE6748A", |_| []);
+        title.answer("0xBC408BA01CA9B0AA", |_| [0]);
+        let packed = |x: f32, y: f32| u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32);
+        title.answer("0x95BE623A0D24F67E", move |_| [packed(7.0, 0.0), 0]);
+        title.answer("0xA44F6468DBED263F", move |_| [packed(1.0, 0.0), 0]);
+        for flag in [
+            "0xB68DFF497791C813",
+            "0x0E3B205C046D5EFD",
+            "0xFF5F4068312543A6",
+            "0xA7E3A4AAB81B1688",
+            "0xB74019DCAC1734B0",
+            "0x0A8CF4A1EE838F2E",
+            "0x901064EEAAD847DB",
+            "0x0D0FF113D58B1E2A",
+            "0xE890D75D3AD79003",
+            "0xD464F8E521B3E7B4",
+        ] {
+            title.answer(flag, |_| [0]);
+        }
+        title.answer("0xD3F03E97A81BA832", |_| [1]);
+        let forces = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&forces);
+        title.answer("0xCCC0F63B0EA170A2", move |args| {
+            assert_eq!(args[2], 1);
+            assert_eq!(args[4], 0);
+            count.fetch_add(1, Relaxed);
+            []
+        });
+        let velocity = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen = Arc::clone(&velocity);
+        title.answer("0x91692E90E3664484", move |args| {
+            *seen.lock().unwrap() = args.to_vec();
+            []
+        });
+        open_movement(&title);
+        title.press(VK_RETURN);
+        title.wait(400);
+        assert!(forces.load(Relaxed) > 0);
+        title.press(VK_RETURN);
+        title.world().player.swimming = true;
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        let args = velocity.lock().unwrap();
+        assert_eq!(args[0], pengvin_test::PLAYER[0]);
+        assert_eq!(args[1], pengvin_test::PLAYER[1]);
+        let vx = f32::from_bits(args[2] as u32);
+        assert!((vx - 13.5).abs() < 0.01, "fast swim velocity was {vx}");
+    }
+
+    #[test]
     fn drunk_mode_toggles_from_effective_state_and_reapplies() {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let title = Title::start::<Menyoo>();
@@ -2204,9 +3806,327 @@ mod tests {
         assert!(!title.draw().texts().contains(&"ON"));
         title.press(VK_RETURN);
         assert_eq!(level.load(Relaxed), 2);
+        let reads = title.calls("0xBC408BA01CA9B0AA").len();
         level.store(0, Relaxed);
         title.wait(400);
         assert_eq!(level.load(Relaxed), 2);
+        assert_eq!(title.calls("0xBC408BA01CA9B0AA").len(), reads);
+    }
+
+    #[test]
+    fn scenario_task_and_prompt_reset_use_the_verified_native_layout() {
+        use std::sync::Mutex;
+        let title = Title::start::<Menyoo>();
+        title.world().player.position = [10.0, 20.0, 30.0];
+        let scenario = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let seen = Arc::clone(&scenario);
+        title.answer("0x9991D4F1CDD40215", move |args| {
+            *seen.lock().unwrap() = args.to_vec();
+            []
+        });
+        title.answer("0x834CDF67555CB075", |_| []);
+        title.answer("0x40BE3B9CE6EC01B3", |_| []);
+        let ok = title.run(|| {
+            let host = title.host();
+            let player = host.game().player().unwrap();
+            native_actions::use_scenario(host.natives(), player)
+        });
+        assert!(ok);
+        let args = scenario.lock().unwrap();
+        assert_eq!(args.len(), 10);
+        assert_eq!(args[0], pengvin_test::PLAYER[0]);
+        assert_eq!(args[1], pengvin_test::PLAYER[1]);
+        assert_eq!(
+            args[2],
+            u64::from(10.0_f32.to_bits()) | (u64::from(20.0_f32.to_bits()) << 32)
+        );
+        assert_eq!(args[3], u64::from(30.0_f32.to_bits()));
+        assert_eq!(args[4], u64::from(35.0_f32.to_bits()));
+        assert_eq!(&args[5..], &[u64::from(u32::MAX), 1, 0, 0, 0]);
+        drop(args);
+        let ok = title.run(|| {
+            let host = title.host();
+            let player = host.game().player().unwrap();
+            native_actions::fix_world_prompts(host.natives(), player)
+        });
+        assert!(ok);
+        let flags = title.calls("0x40BE3B9CE6EC01B3");
+        assert_eq!(&flags[0][2..], &[380, 0]);
+        assert_eq!(&flags[1][2..], &[113, 0]);
+        assert_eq!(title.calls("0x834CDF67555CB075").len(), 1);
+    }
+
+    #[test]
+    fn favorites_pin_open_execute_and_unpin() {
+        let title = Title::start::<Menyoo>();
+        title.answer("0x76405DE098A97F2F", |_| []);
+        title.answer("0x9B2B5774602469A3", |args| {
+            [if args[2] == 2 {
+                u64::from(35.0_f32.to_bits())
+            } else {
+                0
+            }]
+        });
+        title.answer("0xC3357AF4A6E5DEC9", |_| []);
+        title.press(VK_F7);
+        title.press(VK_RETURN);
+        title.press(VK_TAB);
+        assert!(title.draw().texts().contains(&"Pinned Heal & Refill"));
+        let path = title.data_dir().join(FAVORITES_FILE);
+        let saved = load_favorites(&path).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].label, "Heal & Refill");
+        title.press(VK_BACK);
+        title.press(VK_UP);
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Favourites"));
+        assert!(draw.texts().contains(&"Heal & Refill"));
+        title.world().player.health = 50;
+        title.press(VK_RETURN);
+        assert_eq!(title.world().player.health, 200);
+        title.press(VK_TAB);
+        assert!(title.take_toasts().is_empty());
+        assert!(
+            title
+                .draw()
+                .texts()
+                .iter()
+                .any(|line| line.contains("No favorites yet"))
+        );
+        assert!(load_favorites(&path).unwrap().is_empty());
+    }
+
+    fn initial_pins() -> impl Iterator<Item = (&'static str, &'static str)> {
+        [
+            Page::Main,
+            Page::Player,
+            Page::Health,
+            Page::Movement,
+            Page::BodyStats,
+            Page::Cash,
+            Page::Relationship,
+            Page::CriminalProfile,
+            Page::Vehicle,
+            Page::Teleport,
+            Page::WorldTime,
+            Page::WorldWeather,
+            Page::Weapons,
+        ]
+        .into_iter()
+        .flat_map(|page| {
+            page.rows().iter().filter_map(move |&(label, item)| {
+                (pinnable_item(item)
+                    && !(page == Page::Player
+                        && matches!(label, "Heal & Refill" | "Clear Wanted Level")))
+                .then_some((page.title(), label))
+            })
+        })
+        .take(63)
+    }
+
+    fn oversized_pins() -> String {
+        "Unknown Page\tUnknown row\n".repeat(1_400)
+    }
+
+    struct MenyooWithPins<const OVERSIZED: bool>(Menyoo);
+
+    impl<const OVERSIZED: bool> NativeMod for MenyooWithPins<OVERSIZED> {
+        const HAS_OVERLAY: bool = true;
+        const HAS_KEY_LISTENER: bool = true;
+
+        fn init(host: Host) -> Result<Self, String> {
+            let path = Path::new(host.data_dir()).join(FAVORITES_FILE);
+            let mut file = File::create(path).unwrap();
+            if OVERSIZED {
+                file.write_all(oversized_pins().as_bytes()).unwrap();
+            } else {
+                for (page, row) in initial_pins() {
+                    writeln!(file, "{page}\t{row}").unwrap();
+                }
+            }
+            Menyoo::init(host).map(Self)
+        }
+
+        fn tick(&self, frame: u32, dt: f64, ready: bool) {
+            self.0.tick(frame, dt, ready);
+        }
+
+        fn on_key(&self, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
+            self.0.on_key(vk, down, repeats, modifiers)
+        }
+
+        fn overlay(&self, screen: &Overlay) {
+            self.0.overlay(screen);
+        }
+    }
+
+    #[test]
+    fn favorites_enforce_the_same_limits_on_disk_and_live() {
+        let read_rows = |path: &Path| {
+            load_favorites(path)
+                .unwrap()
+                .into_iter()
+                .map(|favorite| (favorite.page.title(), favorite.label))
+                .collect::<Vec<_>>()
+        };
+        let title = Title::start::<MenyooWithPins<false>>();
+        let path = title.data_dir().join(FAVORITES_FILE);
+        let mut expected: Vec<_> = initial_pins().collect();
+        assert_eq!(expected.len(), 63);
+        assert_eq!(read_rows(&path), expected);
+        for vk in [VK_F7, VK_RETURN, VK_TAB] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"Pinned Heal & Refill"));
+        expected.push(("Player", "Heal & Refill"));
+        for vk in [VK_DOWN, VK_TAB] {
+            title.press(vk);
+        }
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Favorites limit reached (64)")
+        );
+        assert_eq!(read_rows(&path), expected);
+
+        let over_cap = title.data_dir().join("OverCap.tsv");
+        let mut disk = fs::read_to_string(&path).unwrap();
+        disk.push_str("Player\tClear Wanted Level\n");
+        fs::write(&over_cap, disk).unwrap();
+        assert_eq!(read_rows(&over_cap), expected);
+
+        for vk in [VK_BACK, VK_UP, VK_RETURN, VK_UP, VK_TAB] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"63 / 63"));
+        assert!(title.draw().texts().contains(&"Unpinned Heal & Refill"));
+        expected.pop();
+        assert_eq!(read_rows(&path), expected);
+        for vk in [VK_BACK, VK_RETURN, VK_DOWN, VK_TAB] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"Pinned Clear Wanted Level"));
+        expected.push(("Player", "Clear Wanted Level"));
+        assert_eq!(read_rows(&path), expected);
+
+        let original = fs::read(&path).unwrap();
+        let temporary = title.data_dir().join("MenuFavourites.tsv.tmp");
+        fs::write(&temporary, "another writer").unwrap();
+        for vk in [VK_BACK, VK_UP, VK_RETURN, VK_UP, VK_TAB] {
+            title.press(vk);
+        }
+        let draw = title.draw();
+        assert!(
+            draw.texts()
+                .iter()
+                .any(|text| text.starts_with("Couldn't save favorites: "))
+        );
+        assert!(draw.texts().contains(&"64 / 64"));
+        assert!(draw.texts().contains(&"Clear Wanted Level"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_to_string(&temporary).unwrap(), "another writer");
+
+        let rename_conflict = title.data_dir().join("RenameConflict.tsv");
+        fs::create_dir(&rename_conflict).unwrap();
+        assert!(save_favorites(&rename_conflict, std::iter::empty()).is_err());
+        assert!(rename_conflict.is_dir());
+        assert!(!rename_conflict.with_extension("tsv.tmp").exists());
+
+        let short = title.data_dir().join("Short.tsv");
+        fs::write(
+            &short,
+            "# Pins\nPlayer\tHeal & Refill\nPlayer\tHeal & Refill\nUnknown\tHeal & Refill\n\
+             Player\tUnknown row\nTime\tClock Hour\nAircraft & Boats\tHelicopters\n\
+             Player\tClear Wanted Level\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_rows(&short),
+            [
+                ("Player", "Heal & Refill"),
+                ("Player", "Clear Wanted Level")
+            ]
+        );
+        drop(title);
+
+        let title = Title::start::<MenyooWithPins<true>>();
+        let path = title.data_dir().join(FAVORITES_FILE);
+        assert_eq!(
+            load_favorites(&path).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for vk in [VK_F7, VK_RETURN, VK_TAB] {
+            title.press(vk);
+        }
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Favorites not saved: MenuFavourites.tsv could not be loaded")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), oversized_pins());
+    }
+
+    #[test]
+    fn clock_selectors_apply_and_infinite_breath_toggles() {
+        let title = Title::start::<Menyoo>();
+        title.answer("0xE140157F368C1995", |_| [0]);
+        title.answer("0x376D4AEC811ACEE7", |_| [1]);
+        for vk in [
+            VK_F7, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_RIGHT, VK_DOWN, VK_DOWN,
+            VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert_eq!(title.world().clock, [13, 0, 0]);
+        title.press(VK_BACK);
+        title.press(VK_BACK);
+        let breath = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let state = Arc::clone(&breath);
+        title.answer("0xF646A4510EBC893F", move |args| {
+            state.store(args[2], std::sync::atomic::Ordering::Relaxed);
+            []
+        });
+        for vk in [
+            VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP,
+            VK_UP, VK_UP, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert_eq!(breath.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(title.draw().texts().contains(&"ON"));
+        let reads = title.calls("PLAYER::PLAYER_PED_ID").len();
+        title.press(VK_ESCAPE);
+        title.frame();
+        assert_eq!(title.calls("PLAYER::PLAYER_PED_ID").len(), reads);
+    }
+
+    #[test]
+    fn selectors_cycle_values_and_wrap() {
+        let mut menu = Menu::default();
+        assert_eq!(menu.selector_value(Selector::KarmaTarget), "Both");
+        menu.adjust_selector(Selector::KarmaTarget, 1);
+        assert_eq!(menu.selector_value(Selector::KarmaTarget), "Jason");
+        menu.adjust_selector(Selector::KarmaTarget, -1);
+        assert_eq!(menu.selector_value(Selector::KarmaTarget), "Both");
+        menu.adjust_selector(Selector::KarmaTier, 1);
+        assert_eq!(menu.selector_value(Selector::KarmaTier), "Hardened");
+        menu.adjust_selector(Selector::RelationshipPoints, -1);
+        assert_eq!(menu.selector_value(Selector::RelationshipPoints), "45");
+        menu.adjust_selector(Selector::WantedLevel, -1);
+        assert_eq!(menu.selector_value(Selector::WantedLevel), "6 stars");
+        for _ in 0..5 {
+            menu.adjust_selector(Selector::KarmaTier, 1);
+        }
+        assert_eq!(menu.selector_value(Selector::KarmaTier), "Hardened");
+        menu.adjust_selector(Selector::KarmaScore, 1);
+        assert_eq!(menu.selector_value(Selector::KarmaScore), "+5");
+        menu.adjust_selector(Selector::KarmaScore, 1);
+        assert_eq!(menu.selector_value(Selector::KarmaScore), "+10");
+        menu.adjust_selector(Selector::ClockMinute, -1);
+        assert_eq!(menu.selector_value(Selector::ClockMinute), "55");
     }
 
     #[test]
@@ -2237,36 +4157,91 @@ mod tests {
             []
         });
         let set = |tier: i32| {
-            title
+            let mut profiles = title
                 .run(|| {
                     let host = title.host();
-                    let player = host.game().player().unwrap();
-                    karma::set_tier(host.natives(), player, tier)
+                    karma::set_tier_target(host.natives(), karma::Target::Jason, tier)
                 })
-                .unwrap()
+                .unwrap();
+            profiles.remove(0)
         };
-        assert_eq!(set(0).score, 0.0);
+        assert_eq!(set(0).score, 10.0);
         assert_eq!(state.lock().unwrap().1, 0);
         assert_eq!(set(1).score, -26.0);
         assert_eq!(set(4).condition, 3);
-        let cleared = title
+        let mut cleared = title
             .run(|| {
                 let host = title.host();
-                let player = host.game().player().unwrap();
-                karma::clear_irredeemable(host.natives(), player)
+                karma::clear_target(host.natives(), karma::Target::Jason)
             })
             .unwrap();
-        assert_eq!((cleared.score, cleared.condition), (0.0, 0));
+        let cleared = cleared.remove(0);
+        assert_eq!((cleared.score, cleared.condition), (10.0, 0));
         *state.lock().unwrap() = (-56.0, 0);
         title.run(|| {
             let host = title.host();
-            let player = host.game().player().unwrap();
-            let profile = karma::read(host.natives(), player).unwrap();
+            let profile = karma::read_target(host.natives(), karma::Target::Jason).unwrap()[0];
             let lock = karma::lock(profile);
             *state.lock().unwrap() = (0.0, 0);
             karma::restore(host.natives(), lock).unwrap();
         });
         assert_eq!(*state.lock().unwrap(), (-56.0, 0));
+    }
+
+    #[test]
+    fn karma_target_both_updates_both_protagonists() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        let title = Title::start::<Menyoo>();
+        let state = Arc::new(Mutex::new(HashMap::<u32, (f32, i32)>::new()));
+        let read = Arc::clone(&state);
+        title.answer("0xDBC5FD94E329B1B7", move |args| {
+            let key = args[0] as u32;
+            let (score, _) = *read.lock().unwrap().get(&key).unwrap_or(&(0.0, 0));
+            [u64::from(score.to_bits())]
+        });
+        let read = Arc::clone(&state);
+        title.answer("0x8E7E5529D775CC9F", move |args| {
+            let key = args[0] as u32;
+            [read.lock().unwrap().get(&key).map_or(0, |(_, c)| *c) as u64]
+        });
+        title.answer("0x6FD083FFCF8D1155", |_| [7]);
+        let write = Arc::clone(&state);
+        title.answer("0x4FA3A918D3A62600", move |args| {
+            let mut state = write.lock().unwrap();
+            let entry = state.entry(args[0] as u32).or_insert((0.0, 0));
+            entry.0 = f32::from_bits(args[1] as u32);
+            []
+        });
+        let write = Arc::clone(&state);
+        title.answer("0xB99BA0E3611EFFBB", move |args| {
+            let mut state = write.lock().unwrap();
+            let entry = state.entry(args[0] as u32).or_insert((0.0, 0));
+            entry.1 = args[1] as i32;
+            []
+        });
+        let profiles = title.run(|| {
+            let host = title.host();
+            karma::set_tier_target(host.natives(), karma::Target::Both, 1).unwrap()
+        });
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(
+            title.run(|| {
+                let host = title.host();
+                karma::clear_target(host.natives(), karma::Target::Both)
+                    .unwrap()
+                    .len()
+            }),
+            2
+        );
+        let state = state.lock().unwrap();
+        for key in [0x257E_5BAC_u32, 0x2FE5_AF54] {
+            let entry = state.get(&key).copied().unwrap();
+            assert_eq!(entry.1, 0);
+            if profiles.iter().any(|p| p.key == key) {
+                assert_eq!(entry.0, 10.0);
+            }
+        }
     }
 
     #[test]
@@ -2287,26 +4262,25 @@ mod tests {
         for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        assert_eq!(
-            title.take_toasts(),
-            ["Pocket $1250 | BuckMe $450000 | Stash $75"]
-        );
-        assert!(title.draw().texts().contains(&"Cash and BuckMe refreshed"));
+        assert!(title.take_toasts().is_empty());
+        let draw = title.draw();
+        assert!(draw.outside().is_empty());
+        let texts = draw.texts().join(" ");
+        assert!(texts.contains("Pocket $1250 | BuckMe $450000 | Stash $75"));
+        assert!(texts.contains("Cash and BuckMe refreshed"));
     }
 
     #[test]
-    fn cash_page_exposes_guarded_add_remove_and_zero_actions() {
-        let title = Title::start::<Menyoo>();
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
-            title.press(vk);
-        }
-        assert!(
-            title
-                .draw()
-                .texts()
-                .iter()
-                .any(|line| line.contains("Cash editing is unavailable"))
-        );
+    fn cash_amount_selector_formats_currency_and_cycles() {
+        let mut menu = Menu::default();
+        assert_eq!(menu.selector_value(Selector::CashAmount), "$1,000");
+        menu.adjust_selector(Selector::CashAmount, -1);
+        assert_eq!(menu.selector_value(Selector::CashAmount), "$500");
+        menu.adjust_selector(Selector::CashAmount, -1);
+        assert_eq!(menu.selector_value(Selector::CashAmount), "$100");
+        menu.adjust_selector(Selector::CashAmount, -1);
+        assert_eq!(menu.selector_value(Selector::CashAmount), "$25,000");
+        assert_eq!(menu.selected_cash_amount(), 25_000);
     }
 
     #[test]
@@ -2341,8 +4315,28 @@ mod tests {
         for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        let toast = title.take_toasts().pop().unwrap();
-        assert!(toast.contains("Health 25") && toast.contains("Muscle 25"));
+        assert!(title.take_toasts().is_empty());
+        let draw = title.draw_at(1568, 882);
+        assert!(draw.outside().is_empty());
+        let popup = draw
+            .shapes
+            .iter()
+            .find(|shape| shape.color == [0.075, 0.09, 0.13, 0.97])
+            .expect("notice popup");
+        let popup_right = popup.area[0] + popup.area[2];
+        for text in draw.shapes.iter().filter(|shape| {
+            !shape.text.is_empty()
+                && shape.area[1] >= popup.area[1] - 1.0
+                && shape.area[1] <= popup.area[1] + popup.area[3]
+        }) {
+            assert!(
+                text.area[0] + text.area[2] <= popup_right + 0.5,
+                "notice text spilled: {}",
+                text.text
+            );
+        }
+        let texts = draw.texts().join(" ");
+        assert!(texts.contains("Health 25") && texts.contains("Muscle 25"));
         title.press(VK_DOWN);
         title.press(VK_RETURN);
         assert!(title.draw().texts().contains(&"Attributes raised"));
@@ -2423,7 +4417,7 @@ mod tests {
             assert_eq!(ammo.load(Relaxed), 100);
             [1]
         });
-        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_RETURN] {
+        for vk in [VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
         assert!(title.draw().texts().contains(&"Ammo refilled"));

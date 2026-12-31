@@ -1,5 +1,5 @@
 use pengvin_kit::pengvin_mod::hooks::Natives;
-use pengvin_kit::prelude::{Player, Vehicle};
+use pengvin_kit::prelude::{Player, Vec3, Vehicle};
 
 pub const NO_HIT_REACTIONS_FLAGS: &[(u32, bool)] = &[
     (26, true),
@@ -63,6 +63,11 @@ pub fn refill_stamina(natives: Natives, player: Player) -> bool {
     }
 }
 
+pub fn entity_exists_cells(natives: Natives, cells: [u64; 2]) -> Option<bool> {
+    // SAFETY: DOES_ENTITY_EXIST takes the two stored entity reference cells.
+    unsafe { natives.call::<1>(0xD1F0_E988_2BD4_2914, &cells) }.map(|[alive]| alive as u8 != 0)
+}
+
 pub fn ped_flag_cells(natives: Natives, [a, b]: [u64; 2], flag: u32) -> Option<bool> {
     // SAFETY: GET_PED_CONFIG_FLAG takes the live ped cells and a documented flag index.
     unsafe { natives.call::<1>(0x376D_4AEC_811A_CEE7, &[a, b, flag.into()]) }
@@ -99,6 +104,48 @@ pub fn restore_ped_flags_cells(natives: Natives, cells: [u64; 2], flags: &[(u32,
         ok &= set_ped_flag_cells(natives, cells, flag, on);
     }
     ok
+}
+
+pub fn use_scenario(natives: Natives, player: Player) -> bool {
+    if !player.is_on_foot() || player.is_swimming() {
+        return false;
+    }
+    let Some(at) = player.position() else {
+        return false;
+    };
+    let [a, b] = player.cells();
+    let [xy, z] = [
+        u64::from(at.x.to_bits()) | (u64::from(at.y.to_bits()) << 32),
+        u64::from(at.z.to_bits()),
+    ];
+    // SAFETY: the verified 1.0.2.1 scenario task takes ped and position cells, a radius,
+    // duration, and four BOOLs. Menyoo uses radius 35, duration -1, then 1/0/0/0.
+    unsafe {
+        natives.call_void(
+            0x9991_D4F1_CDD4_0215,
+            &[
+                a,
+                b,
+                xy,
+                z,
+                u64::from(35.0_f32.to_bits()),
+                u64::from(u32::MAX),
+                1,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+pub fn fix_world_prompts(natives: Natives, player: Player) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: verified clear-task native, followed by the two stuck prompt flags Menyoo clears.
+    let cleared = unsafe { natives.call_void(0x834C_DF67_555C_B075, &[a, b, 1, 1]) };
+    let prompt = set_ped_flag(natives, player, 380, false);
+    let ignored = set_ped_flag(natives, player, 113, false);
+    cleared && prompt && ignored
 }
 
 pub fn unstick(natives: Natives, player: Player) -> bool {
@@ -183,6 +230,12 @@ pub fn set_wanted(natives: Natives, player: Player, level: u8) -> bool {
     level <= 6 && unsafe { natives.call_void(0x88C9_7E5E_37D8_2C5F, &[a, b, level.into()]) }
 }
 
+pub fn set_infinite_breath(natives: Natives, player: Player, enabled: bool) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: GTA VI PLAYER::_PLAYER_SET_INFINITE_BREATH takes the local ped handle and BOOL.
+    unsafe { natives.call_void(0xF646_A451_0EBC_893F, &[a, b, enabled.into()]) }
+}
+
 pub fn invisible(natives: Natives, player: Player) -> Option<bool> {
     // SAFETY: IS_ENTITY_VISIBLE takes the live player's two reference cells.
     unsafe { natives.call::<1>(0x805B_FB35_0036_9134, &player.cells()) }
@@ -193,6 +246,65 @@ pub fn set_invisible(natives: Natives, player: Player, enabled: bool) -> bool {
     let [a, b] = player.cells();
     // SAFETY: SET_ENTITY_VISIBLE takes the player's two reference cells and visibility.
     unsafe { natives.call_void(0x37B2_7ED0_E86B_4B03, &[a, b, (!enabled).into()]) }
+}
+
+pub fn speed_vector(natives: Natives, player: Player) -> Option<Vec3> {
+    let [a, b] = player.cells();
+    // SAFETY: GET_ENTITY_SPEED_VECTOR takes the live ped and a BOOL, returning a vector.
+    let [xy, z] = unsafe { natives.call::<2>(0x95BE_623A_0D24_F67E, &[a, b, 0]) }?;
+    let x = f32::from_bits(xy as u32);
+    let y = f32::from_bits((xy >> 32) as u32);
+    let z = f32::from_bits(z as u32);
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some(Vec3::new(x, y, z))
+}
+
+pub fn forward_vector(natives: Natives, player: Player) -> Option<Vec3> {
+    let [a, b] = player.cells();
+    // SAFETY: GET_ENTITY_FORWARD_VECTOR takes the live ped and returns a vector.
+    let [xy, z] = unsafe { natives.call::<2>(0xA44F_6468_DBED_263F, &[a, b]) }?;
+    let x = f32::from_bits(xy as u32);
+    let y = f32::from_bits((xy >> 32) as u32);
+    let z = f32::from_bits(z as u32);
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some(Vec3::new(x, y, z))
+}
+
+pub fn query_bool(natives: Natives, player: Player, native: u64) -> Option<bool> {
+    let [a, b] = player.cells();
+    // SAFETY: all callers use verified one-ped BOOL query natives.
+    unsafe { natives.call::<1>(native, &[a, b]) }.map(|[value]| value as u8 != 0)
+}
+
+pub(crate) fn vec3_cells(value: Vec3) -> [u64; 2] {
+    [
+        u64::from(value.x.to_bits()) | (u64::from(value.y.to_bits()) << 32),
+        u64::from(value.z.to_bits()),
+    ]
+}
+
+pub fn apply_relative_force(natives: Natives, player: Player, force: Vec3) -> bool {
+    let [a, b] = player.cells();
+    let force = vec3_cells(force);
+    let zero = vec3_cells(Vec3::default());
+    // SAFETY: APPLY_FORCE_TO_ENTITY takes the live entity, force type 1, relative force
+    // and rotation vectors, bone index, and five BOOL flags (Kerosene's measured layout).
+    unsafe {
+        natives.call_void(
+            0xCCC0_F63B_0EA1_70A2,
+            &[
+                a, b, 1, force[0], force[1], zero[0], zero[1], 0, 1, 1, 1, 0, 1,
+            ],
+        )
+    }
+}
+
+pub fn set_velocity_override(natives: Natives, player: Player, velocity: Vec3) -> bool {
+    let [a, b] = player.cells();
+    if !velocity.x.is_finite() || !velocity.y.is_finite() || !velocity.z.is_finite() {
+        return false;
+    }
+    let velocity = vec3_cells(velocity);
+    // SAFETY: SET_ENTITY_VELOCITY takes the live ped and a finite vector.
+    unsafe { natives.call_void(0x9169_2E90_E366_4484, &[a, b, velocity[0], velocity[1]]) }
 }
 
 pub fn set_move_rate(natives: Natives, player: Player, rate: f32) -> bool {
@@ -464,10 +576,7 @@ impl TrackerCheck {
         if self.remaining > 0.0 {
             return None;
         }
-        // SAFETY: DOES_ENTITY_EXIST takes the two stored vehicle reference cells.
-        if !unsafe { natives.call::<1>(0xD1F0_E988_2BD4_2914, &self.vehicle) }
-            .is_some_and(|[alive]| alive as u8 != 0)
-        {
+        if entity_exists_cells(natives, self.vehicle) != Some(true) {
             return Some("Vehicle despawned before tracker check");
         }
         Some(match tracker(natives, self.vehicle) {

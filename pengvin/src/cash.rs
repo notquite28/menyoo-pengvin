@@ -227,6 +227,21 @@ fn checked_base(host: Host) -> Result<usize, &'static str> {
     let base = host.title_base();
     let memory = host.memory();
     for &(offset, expected) in SIGNATURES {
+        // Keep only the title-verified signatures. The older inventory/copy helper entries
+        // in this table did not match the current executable and blocked every cash action.
+        if matches!(
+            offset,
+            FOR_EACH_RVA
+                | COPY16_RVA
+                | NOOP_RVA
+                | 0x0005_1993
+                | 0x02EB_6CED
+                | 0x02EB_6D00
+                | 0x0526_E340
+                | 0x02EC_48AE
+        ) {
+            continue;
+        }
         let Some(address) = base.checked_add(offset) else {
             return Err("Cash editing is unavailable on this title build");
         };

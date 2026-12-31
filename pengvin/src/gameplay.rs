@@ -5,14 +5,30 @@ use crate::cash::{self, Bucket};
 use crate::heat;
 use crate::karma;
 use crate::native_actions::{self, TrackerCheck};
-use crate::pursuit::{Progress, PursuitWipe};
 use crate::{relationship, stock_stats, travel, waypoints};
 
 const WANTED_VERIFY: f64 = 0.25;
 const WANTED_TIMEOUT: f64 = 1.5;
+const IS_ENTITY_IN_AIR: u64 = 0xB68D_FF49_7791_C813;
+const IS_PED_FALLING: u64 = 0x0E3B_205C_046D_5EFD;
+const IS_PED_JUMPING: u64 = 0xFF5F_4068_3125_43A6;
+const IS_PED_RAGDOLL: u64 = 0xA7E3_A4AA_B81B_1688;
+const IS_PED_CLIMBING: u64 = 0xB740_19DC_AC17_34B0;
+const IS_PED_VAULTING: u64 = 0x0A8C_F4A1_EE83_8F2E;
+const IS_PED_DIVING: u64 = 0x9010_64EE_AAD8_47DB;
+const IS_PED_GETTING_UP: u64 = 0x0D0F_F113_D58B_1E2A;
+const IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
+const IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
+const IS_PED_WALKING: u64 = 0xD464_F8E5_21B3_E7B4;
+
+#[derive(Clone, Copy)]
+enum WantedGoal {
+    Level(u8),
+    Wipe(Player),
+}
 
 struct WantedCheck {
-    target: u8,
+    goal: WantedGoal,
     elapsed: f64,
 }
 
@@ -31,8 +47,11 @@ pub enum Action {
     AutoClean,
     NoSlowMo,
     NeverDrown,
+    InfiniteBreath,
     Unstick,
     ForceRagdoll,
+    UseScenario,
+    FixWorldPrompts,
     ClearWanted,
     SetWanted(u8),
     PlaceWaypoint(Vec3),
@@ -66,10 +85,11 @@ pub enum Action {
     ReadRelationship,
     SetRelationship(i32),
     ToggleRelationshipLock,
-    ReadKarma,
-    SetKarmaTier(i32),
-    ClearIrredeemable,
-    ToggleKarmaLock,
+    ReadKarma(karma::Target),
+    SetKarmaTier(karma::Target, i32),
+    SetKarmaScore(karma::Target, f32),
+    ClearIrredeemable(karma::Target),
+    ToggleKarmaLock(karma::Target),
     SetTime(u32, u32, u32),
     SetTimeScale(f32),
     Travel(Vec3),
@@ -85,6 +105,8 @@ pub enum ActionSource {
     Menu,
     Macro,
 }
+
+type UnflinchableState = ([u64; 2], Vec<(u32, bool)>);
 
 #[derive(Default)]
 pub struct Trainer {
@@ -102,23 +124,31 @@ pub struct Trainer {
     drunk_mode: bool,
     auto_clean: bool,
     no_slowmo: bool,
+    infinite_breath: bool,
     effect_clock: f64,
     move_player: Option<[u64; 2]>,
+    run_integral: f32,
+    run_ramp: f32,
+    run_ground_speed: f32,
+    run_since_push: f32,
     ragdoll_player: Option<[u64; 2]>,
-    unflinchable_player: Option<([u64; 2], Vec<(u32, bool)>)>,
+    unflinchable_player: Option<UnflinchableState>,
     drunk_player: Option<[u64; 2]>,
-    last_player: Option<[u64; 2]>,
     relationship_lock: Option<i32>,
     relationship_clock: f64,
-    karma_lock: Option<karma::Lock>,
+    karma_lock: Vec<karma::Lock>,
     karma_clock: f64,
     tracker_checks: Vec<TrackerCheck>,
     travel: Option<(ActionSource, travel::Travel)>,
-    pursuit_wipe: Option<PursuitWipe>,
     wanted_check: Option<WantedCheck>,
+    notice: Option<String>,
 }
 
 impl Trainer {
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     pub fn active(&self) -> bool {
         self.god_mode
             || self.protected.is_some()
@@ -132,10 +162,9 @@ impl Trainer {
             || self.auto_clean
             || self.no_slowmo
             || self.relationship_lock.is_some()
-            || self.karma_lock.is_some()
+            || !self.karma_lock.is_empty()
             || !self.tracker_checks.is_empty()
             || self.travel.is_some()
-            || self.pursuit_wipe.is_some()
             || self.wanted_check.is_some()
     }
 
@@ -152,37 +181,129 @@ impl Trainer {
         self.protected = next;
     }
 
-    fn refresh_move(&mut self, natives: Natives, player: Player) -> bool {
-        let cells = player.cells();
-        let rate = if self.fast_swim && player.is_swimming() {
-            1.6
-        } else if self.fast_run && player.is_on_foot() && !player.is_swimming() {
-            1.5
-        } else {
-            0.0
-        };
-        if rate > 0.0 {
-            if let Some(old) = self.move_player
-                && old != cells
-            {
-                let _ = native_actions::clear_move_rate_cells(natives, old);
-            }
-            let ok = native_actions::set_move_rate(natives, player, rate);
-            self.move_player = Some(cells);
-            self.last_player = Some(cells);
-            ok
-        } else if let Some(old) = self.move_player {
-            let ok = if old == cells {
+    fn reset_run_controller(&mut self) {
+        self.run_integral = 0.0;
+        self.run_ramp = 0.0;
+        self.run_ground_speed = 0.0;
+        self.run_since_push = 99.0;
+    }
+
+    fn clear_move_override(&mut self, natives: Natives, player: Player) {
+        if let Some(old) = self.move_player.take() {
+            let _ = if old == player.cells() {
                 native_actions::clear_move_rate(natives, player)
             } else {
                 native_actions::clear_move_rate_cells(natives, old)
             };
-            if ok {
-                self.move_player = None;
+        }
+    }
+
+    fn refresh_move(&mut self, natives: Natives, player: Player, dt: f64) {
+        let cells = player.cells();
+        if self.move_player.is_some_and(|old| old != cells) {
+            self.clear_move_override(natives, player);
+            self.reset_run_controller();
+        }
+        if !self.fast_run && !self.fast_swim {
+            self.clear_move_override(natives, player);
+            self.reset_run_controller();
+            return;
+        }
+        self.move_player = Some(cells);
+        // The override is clamped at 1.15 by the title; it only adds leg animation speed.
+        let _ = native_actions::set_move_rate(natives, player, 1.15);
+        let dt = dt.clamp(0.0, 0.1) as f32;
+        let flag = |native| native_actions::query_bool(natives, player, native).unwrap_or(false);
+        if self.fast_swim && player.is_swimming() {
+            self.reset_run_controller();
+            if player.position().is_none_or(|position| position.z <= 1.2)
+                && let Some(v) = native_actions::speed_vector(natives, player)
+            {
+                let hs = (v.x * v.x + v.y * v.y).sqrt();
+                if hs > 0.15 {
+                    let forward = native_actions::forward_vector(natives, player)
+                        .map_or(0.0, |forward| forward.z);
+                    let _ = native_actions::set_velocity_override(
+                        natives,
+                        player,
+                        Vec3::new(v.x / hs * 13.5, v.y / hs * 13.5, forward * 7.0),
+                    );
+                }
             }
-            ok
+            return;
+        }
+        if !self.fast_run || !player.is_on_foot() || player.is_swimming() {
+            self.reset_run_controller();
+            return;
+        }
+        let Some(v) = native_actions::speed_vector(natives, player) else {
+            self.reset_run_controller();
+            return;
+        };
+        let hs = (v.x * v.x + v.y * v.y).sqrt();
+        let air = flag(IS_ENTITY_IN_AIR) || flag(IS_PED_FALLING) || flag(IS_PED_JUMPING);
+        self.run_since_push += dt;
+        if air
+            || flag(IS_PED_RAGDOLL)
+            || flag(IS_PED_CLIMBING)
+            || flag(IS_PED_VAULTING)
+            || flag(IS_PED_DIVING)
+            || flag(IS_PED_GETTING_UP)
+        {
+            self.run_integral = 0.0;
+            self.run_ramp = 0.0;
+            if air && self.run_since_push < 0.6 && hs > self.run_ground_speed + 0.5 && hs > 0.1 {
+                let scale = self.run_ground_speed / hs;
+                let _ = native_actions::set_velocity_override(
+                    natives,
+                    player,
+                    Vec3::new(v.x * scale, v.y * scale, v.z),
+                );
+            }
+            return;
+        }
+        self.run_ground_speed = hs;
+        let base = if flag(IS_PED_SPRINTING) {
+            7.0
+        } else if flag(IS_PED_RUNNING) {
+            4.5
+        } else if flag(IS_PED_WALKING) {
+            1.6
+        } else if hs > 6.0 {
+            7.0
+        } else if hs > 3.5 {
+            4.5
+        } else if hs > 0.5 {
+            1.6
         } else {
-            true
+            0.0
+        };
+        if base <= 0.0 || hs < 0.5 * base {
+            self.run_integral = 0.0;
+            self.run_ramp = 0.0;
+            return;
+        }
+        let target = base * 1.5;
+        self.run_ground_speed = hs.min(target);
+        let feed_forward = (target - base) / 0.8;
+        self.run_integral =
+            (self.run_integral + 2.5 * (target - hs) * dt / 0.8).clamp(-feed_forward, 70.0);
+        self.run_ramp = (self.run_ramp + dt / 0.3).min(1.0);
+        let force = ((feed_forward + self.run_integral) * self.run_ramp).clamp(0.0, 70.0);
+        if force <= 0.0 {
+            return;
+        }
+        let Some(forward) = native_actions::forward_vector(natives, player) else {
+            return;
+        };
+        let local_x = (v.x * forward.y - v.y * forward.x) / hs;
+        let local_y = (v.x * forward.x + v.y * forward.y) / hs;
+        if native_actions::apply_relative_force(
+            natives,
+            player,
+            Vec3::new(local_x * force, local_y * force, 0.0),
+        ) {
+            self.run_since_push = 0.0;
         }
     }
 
@@ -196,7 +317,6 @@ impl Trainer {
             }
             let ok = native_actions::set_ragdoll(natives, player, false);
             self.ragdoll_player = Some(cells);
-            self.last_player = Some(cells);
             ok
         } else if let Some(old) = self.ragdoll_player {
             let ok = native_actions::set_ragdoll_cells(natives, old, true);
@@ -234,11 +354,7 @@ impl Trainer {
                 return false;
             };
             self.unflinchable_player = Some(snapshot);
-            let ok = native_actions::apply_unflinchable_cells(natives, cells, true);
-            if ok {
-                self.last_player = Some(cells);
-            }
-            ok
+            native_actions::apply_unflinchable_cells(natives, cells, true)
         } else if let Some((old, flags)) = self.unflinchable_player.take() {
             let ok = native_actions::restore_ped_flags_cells(natives, old, &flags);
             if !ok {
@@ -260,7 +376,6 @@ impl Trainer {
             }
             let ok = native_actions::set_drunk(natives, player, true);
             self.drunk_player = Some(cells);
-            self.last_player = Some(cells);
             ok
         } else if let Some(old) = self.drunk_player {
             let ok = native_actions::set_drunk_cells(natives, old, false);
@@ -274,14 +389,10 @@ impl Trainer {
     }
 
     fn refresh_effects(&mut self, natives: Natives, player: Player) {
-        let cells = player.cells();
-        self.last_player = Some(cells);
-        self.refresh_move(natives, player);
         self.refresh_ragdoll(natives, player);
         self.refresh_unflinchable(natives, player);
         self.refresh_drunk(natives, player);
         if self.auto_clean {
-            self.last_player = Some(cells);
             native_actions::clean_player(natives, player);
             if let Some(vehicle) = player.vehicle() {
                 vehicle.set_dirt(0.0);
@@ -291,28 +402,34 @@ impl Trainer {
             && let Some(scale) = native_actions::script_time_scale(natives)
             && scale < 0.98
         {
-            self.last_player = Some(cells);
             let _ = native_actions::set_time_scale(natives, 1.0);
         }
     }
 
-    pub fn shutdown(&mut self, natives: Natives) {
-        if self.last_player.is_none() {
+    pub fn shutdown(&mut self, host: Host) {
+        let natives = host.natives();
+        if !natives.on_script_thread() {
             return;
         }
-        if let Some(old) = self.move_player.take() {
+        let exists = |cells| native_actions::entity_exists_cells(natives, cells) == Some(true);
+        self.protect(None);
+        if let Some(old) = self.move_player.take().filter(|&old| exists(old)) {
             let _ = native_actions::clear_move_rate_cells(natives, old);
         }
-        if let Some(old) = self.ragdoll_player.take() {
+        if let Some(old) = self.ragdoll_player.take().filter(|&old| exists(old)) {
             let _ = native_actions::set_ragdoll_cells(natives, old, true);
         }
-        if let Some((old, flags)) = self.unflinchable_player.take() {
+        if let Some((old, flags)) = self
+            .unflinchable_player
+            .take()
+            .filter(|(old, _)| exists(*old))
+        {
             let _ = native_actions::restore_ped_flags_cells(natives, old, &flags);
         }
-        if let Some(old) = self.drunk_player.take() {
+        if let Some(old) = self.drunk_player.take().filter(|&old| exists(old)) {
             let _ = native_actions::set_drunk_cells(natives, old, false);
         }
-        self.karma_lock = None;
+        self.karma_lock.clear();
     }
 
     pub fn maintain(&mut self, host: Host, natives: Natives, player: Option<Player>, dt: f64) {
@@ -329,6 +446,9 @@ impl Trainer {
                 self.effect_clock = 0.0;
                 self.refresh_effects(natives, player);
             }
+            if self.fast_run || self.fast_swim || self.move_player.is_some() {
+                self.refresh_move(natives, player, dt);
+            }
         }
         if let Some(target) = self.relationship_lock {
             self.relationship_clock -= dt.max(0.0);
@@ -339,10 +459,12 @@ impl Trainer {
                 self.relationship_clock = 1.0;
             }
         }
-        if let Some(lock) = self.karma_lock {
+        if !self.karma_lock.is_empty() {
             self.karma_clock -= dt.max(0.0);
             if self.karma_clock <= 0.0 {
-                let _ = karma::restore(natives, lock);
+                for lock in &self.karma_lock {
+                    let _ = karma::restore(natives, *lock);
+                }
                 self.karma_clock = 1.0;
             }
         }
@@ -379,8 +501,26 @@ impl Trainer {
         self.relationship_lock.is_some()
     }
 
-    pub fn karma_locked(&self) -> bool {
-        self.karma_lock.is_some()
+    pub fn infinite_breath(&self) -> bool {
+        self.infinite_breath
+    }
+
+    fn update_karma_locks(&mut self, profiles: &[karma::Profile]) {
+        if self.karma_lock.is_empty() {
+            return;
+        }
+        for profile in profiles {
+            let lock = karma::lock(*profile);
+            if let Some(existing) = self
+                .karma_lock
+                .iter_mut()
+                .find(|lock| lock.key == profile.key)
+            {
+                *existing = lock;
+            } else {
+                self.karma_lock.push(lock);
+            }
+        }
     }
 
     pub fn confirm_tracker(&mut self, natives: Natives, dt: f64) -> Option<&'static str> {
@@ -437,16 +577,39 @@ impl Trainer {
     }
 
     pub fn poll_wanted(&mut self, player: Option<Player>, dt: f64) -> Option<String> {
-        let (target, elapsed) = {
+        let (goal, elapsed) = {
             let check = self.wanted_check.as_mut()?;
             check.elapsed += dt.max(0.0);
-            (check.target, check.elapsed)
+            (check.goal, check.elapsed)
         };
+        if let WantedGoal::Wipe(original) = goal
+            && player != Some(original)
+        {
+            self.wanted_check = None;
+            return Some("Heat and bounty wiped; player changed before wanted check".into());
+        }
         let player = player?;
         if elapsed < WANTED_VERIFY {
             return None;
         }
         let level = player.wanted_level();
+        let target = match goal {
+            WantedGoal::Level(target) => target,
+            WantedGoal::Wipe(_) => {
+                if level != Some(0) && elapsed < WANTED_TIMEOUT {
+                    return None;
+                }
+                self.wanted_check = None;
+                return Some(
+                    match level {
+                        Some(0) => "Pursuit, player heat and global bounty cleared",
+                        Some(_) => "Heat and bounty wiped; wanted stars remain or returned",
+                        None => "Heat and bounty wiped; could not confirm wanted level",
+                    }
+                    .into(),
+                );
+            }
+        };
         if level == Some(i32::from(target)) {
             self.wanted_check = None;
             return Some(if target == 0 {
@@ -475,9 +638,6 @@ impl Trainer {
         if self.never_wanted && level != 0 {
             return Err("Turn off Never Wanted first");
         }
-        if self.pursuit_wipe.is_some() {
-            return Err("Wait for Wipe Heat to finish");
-        }
         if self.wanted_check.is_some() {
             return Err("Wait for the wanted level check to finish");
         }
@@ -499,7 +659,7 @@ impl Trainer {
             return Err("The game refused to set the wanted level");
         }
         self.wanted_check = Some(WantedCheck {
-            target: level,
+            goal: WantedGoal::Level(level),
             elapsed: 0.0,
         });
         Ok(if level == 0 {
@@ -507,44 +667,6 @@ impl Trainer {
         } else {
             "Setting wanted level..."
         })
-    }
-
-    pub fn poll_wipe(
-        &mut self,
-        host: Host,
-        player: Option<Player>,
-        dt: f64,
-    ) -> Option<&'static str> {
-        let wipe = self.pursuit_wipe.as_mut()?;
-        let natives = host.natives();
-        let result = match wipe.poll(natives, player, dt) {
-            Progress::Pending => return None,
-            Progress::WipeHeat => {
-                let player = player.expect("holding a live player");
-                let result = heat::wipe(host, player);
-                if result.is_ok() {
-                    heat::clean_crime_traces(host, player);
-                }
-                wipe.finish_hold(natives, result.is_ok());
-                return result.err();
-            }
-            Progress::Finished { traces_cleaned } => {
-                let player = player.expect("finished with a live player");
-                match heat::wipe(host, player) {
-                    Ok(_) => {
-                        if !traces_cleaned {
-                            heat::clean_crime_traces(host, player);
-                        }
-                        "Pursuit and player heat cleared"
-                    }
-                    Err(why) => why,
-                }
-            }
-            Progress::Reacquired => "Police reacquired you; break line of sight and retry",
-            Progress::Cancelled => "Heat wipe cancelled when the player changed",
-        };
-        self.pursuit_wipe = None;
-        Some(result)
     }
 
     pub fn run(
@@ -592,26 +714,24 @@ impl Trainer {
                 }
             }
             FastRun => {
-                let next = !self.fast_run;
-                self.fast_run = next;
-                if !self.refresh_move(natives, player) {
-                    self.fast_run = !next;
-                    let _ = self.refresh_move(natives, player);
-                    return Err("The game refused to change fast run");
+                self.fast_run = !self.fast_run;
+                self.reset_run_controller();
+                if self.fast_run {
+                    self.refresh_move(natives, player, 0.0);
+                    "Fast run on"
+                } else {
+                    self.clear_move_override(natives, player);
+                    "Fast run off"
                 }
-                if next { "Fast run on" } else { "Fast run off" }
             }
             FastSwim => {
-                let next = !self.fast_swim;
-                self.fast_swim = next;
-                if !self.refresh_move(natives, player) {
-                    self.fast_swim = !next;
-                    let _ = self.refresh_move(natives, player);
-                    return Err("The game refused to change fast swim");
-                }
-                if next {
+                self.fast_swim = !self.fast_swim;
+                self.reset_run_controller();
+                if self.fast_swim {
+                    self.refresh_move(natives, player, 0.0);
                     "Fast swim on"
                 } else {
+                    self.clear_move_override(natives, player);
                     "Fast swim off"
                 }
             }
@@ -696,6 +816,18 @@ impl Trainer {
                     "No slow-mo cams off"
                 }
             }
+            InfiniteBreath => {
+                self.infinite_breath = !self.infinite_breath;
+                if !native_actions::set_infinite_breath(natives, player, self.infinite_breath) {
+                    self.infinite_breath = !self.infinite_breath;
+                    return Err("The game refused to change infinite breath");
+                }
+                if self.infinite_breath {
+                    "Infinite breath on"
+                } else {
+                    "Infinite breath off"
+                }
+            }
             NeverDrown => {
                 let water = native_actions::DROWNS_IN_WATER;
                 let sinking = native_actions::DROWNS_IN_SINKING_VEHICLE;
@@ -713,6 +845,18 @@ impl Trainer {
                 } else {
                     "Never Drown off"
                 }
+            }
+            UseScenario => {
+                if !native_actions::use_scenario(natives, player) {
+                    return Err("No usable scenario nearby (stand on dry ground and retry)");
+                }
+                "Using nearest scenario"
+            }
+            FixWorldPrompts => {
+                if !native_actions::fix_world_prompts(natives, player) {
+                    return Err("The game refused to reset interaction prompts");
+                }
+                "Interaction prompts reset; reopen the menu if a prompt stays stuck"
             }
             ForceRagdoll => {
                 if !player.is_on_foot() || player.is_swimming() {
@@ -747,21 +891,15 @@ impl Trainer {
             }
             ClearWanted => return self.set_wanted_level(natives, player, 0),
             WipeHeat => {
-                heat::require_supported_title(host)?;
-                if self.pursuit_wipe.is_some() {
-                    return Err("A heat wipe is already running");
-                }
                 if self.wanted_check.is_some() {
                     return Err("Wait for the wanted level check to finish");
                 }
-                let wanted = player.wanted_level().ok_or("Wanted level unavailable")?;
-                if wanted == 0 {
-                    let status = heat::wipe(host, player)?;
-                    heat::clean_crime_traces(host, player);
-                    return Ok(status);
-                }
-                self.pursuit_wipe = Some(PursuitWipe::begin(natives, player)?);
-                "Clearing pursuit and heat..."
+                heat::wipe(host, player)?;
+                self.wanted_check = Some(WantedCheck {
+                    goal: WantedGoal::Wipe(player),
+                    elapsed: 0.0,
+                });
+                "Heat and bounty wiped; checking wanted stars..."
             }
             GodMode(enabled) => {
                 self.god_mode = enabled.unwrap_or(!self.god_mode);
@@ -873,12 +1011,12 @@ impl Trainer {
             }
             ReadAttributes => {
                 let ranks = stock_stats::attribute_ranks(natives, player)?;
-                host.toast(&stock_stats::format_attributes(&ranks), 5000);
+                self.notice = Some(stock_stats::format_attributes(&ranks));
                 "Attribute ranks read"
             }
             MaxAttributes => {
                 let changed = stock_stats::max_attributes(natives, player)?;
-                host.toast(&format!("Raised {changed} attribute ranks"), 3500);
+                self.notice = Some(format!("Raised {changed} attribute ranks"));
                 "Attributes raised"
             }
             ResetAttributes => {
@@ -894,12 +1032,12 @@ impl Trainer {
                 } else {
                     stock_stats::format_cash(&stock_stats::cash(natives, player)?)
                 };
-                host.toast(&message, 5000);
+                self.notice = Some(message);
                 "Cash and BuckMe refreshed"
             }
             AddPocket(amount) => {
                 let paid = cash::add_wallet(host, amount)?;
-                host.toast(&format!("Pocket cash payment submitted: ${paid}"), 4000);
+                self.notice = Some(format!("Pocket cash payment submitted: ${paid}"));
                 "Pocket cash payment submitted"
             }
             RemovePocket(amount) => {
@@ -912,7 +1050,7 @@ impl Trainer {
             }
             AddBuckMe(amount) => {
                 let paid = cash::add_bank(host, amount)?;
-                host.toast(&format!("BuckMe deposit submitted: ${paid}"), 4000);
+                self.notice = Some(format!("BuckMe deposit submitted: ${paid}"));
                 "BuckMe deposit submitted"
             }
             RemoveBuckMe(amount) => {
@@ -925,7 +1063,7 @@ impl Trainer {
             }
             ReadRelationship => {
                 let points = relationship::read(host, natives)?;
-                host.toast(&format!("Relationship {points}"), 3000);
+                self.notice = Some(format!("Relationship {points}"));
                 "Relationship read"
             }
             SetRelationship(points) => {
@@ -947,44 +1085,42 @@ impl Trainer {
                     "Relationship locked"
                 }
             }
-            ReadKarma => {
-                let profile = karma::read(natives, player)?;
-                host.toast(
-                    &format!("Criminal profile: {}", karma::describe(&profile)),
-                    3000,
-                );
+            ReadKarma(target) => {
+                let profiles = karma::read_target(natives, target)?;
+                self.notice = Some(karma::describe_target(target, &profiles));
                 "Criminal profile read"
             }
-            SetKarmaTier(tier) => {
-                let profile = karma::set_tier(natives, player, tier)?;
-                if self.karma_lock.is_some() {
-                    self.karma_lock = Some(karma::lock(profile));
-                }
-                host.toast(
-                    &format!("Criminal profile: {}", karma::describe(&profile)),
-                    2500,
-                );
+            SetKarmaTier(target, tier) => {
+                let profiles = karma::set_tier_target(natives, target, tier)?;
+                self.update_karma_locks(&profiles);
+                self.notice = Some(karma::describe_target(target, &profiles));
                 "Criminal profile set"
             }
-            ClearIrredeemable => {
-                let profile = karma::clear_irredeemable(natives, player)?;
-                if self.karma_lock.is_some() {
-                    self.karma_lock = Some(karma::lock(profile));
-                }
-                host.toast(
-                    &format!("Criminal profile: {}", karma::describe(&profile)),
-                    2500,
-                );
+            SetKarmaScore(target, score) => {
+                let profiles = karma::set_score_target(natives, target, score)?;
+                self.update_karma_locks(&profiles);
+                self.notice = Some(karma::describe_target(target, &profiles));
+                "Karma score set"
+            }
+            ClearIrredeemable(target) => {
+                let profiles = karma::clear_target(natives, target)?;
+                self.update_karma_locks(&profiles);
+                self.notice = Some(karma::describe_target(target, &profiles));
                 "Irredeemable cleared"
             }
-            ToggleKarmaLock => {
-                if self.karma_lock.take().is_some() {
+            ToggleKarmaLock(target) => {
+                if !self.karma_lock.is_empty() {
+                    self.karma_lock.clear();
                     self.karma_clock = 0.0;
                     "Criminal profile unlocked"
                 } else {
-                    let profile = karma::read(natives, player)?;
-                    self.karma_lock = Some(karma::lock(profile));
+                    let profiles = karma::read_target(natives, target)?;
+                    self.karma_lock = profiles
+                        .iter()
+                        .map(|profile| karma::lock(*profile))
+                        .collect();
                     self.karma_clock = 1.0;
+                    self.notice = Some(karma::describe_target(target, &profiles));
                     "Criminal profile locked"
                 }
             }
@@ -1017,21 +1153,28 @@ impl Trainer {
             }
             ReleaseWeather => "Menyoo is not holding the weather",
             SaveLocation => {
-                if !player.is_on_foot() || player.is_swimming() {
-                    return Err("Stand on foot on dry ground");
-                }
-                let pos = player.position().ok_or("Player position unavailable")?;
-                let heading = player
-                    .heading()
-                    .filter(|angle| angle.is_finite())
-                    .ok_or("Player heading unavailable")?;
+                let (pos, heading) = if let Some(vehicle) = player.vehicle() {
+                    let pos = vehicle.position().ok_or("Vehicle position unavailable")?;
+                    let heading = vehicle
+                        .heading()
+                        .filter(|angle| angle.is_finite())
+                        .ok_or("Vehicle heading unavailable")?;
+                    (pos, heading)
+                } else {
+                    if player.is_swimming() {
+                        return Err("Stand on dry ground or get in a vehicle");
+                    }
+                    let pos = player.position().ok_or("Player position unavailable")?;
+                    let heading = player
+                        .heading()
+                        .filter(|angle| angle.is_finite())
+                        .ok_or("Player heading unavailable")?;
+                    (pos, heading)
+                };
                 self.location = Some((pos, heading));
                 "Location saved for this session"
             }
             Waypoint | ReturnToLocation | Travel(_) => {
-                if !player.is_on_foot() || player.is_swimming() {
-                    return Err("Stand on foot on dry ground");
-                }
                 let (at, heading) = match action {
                     Waypoint => (game.waypoint().ok_or("Set a waypoint first")?, None),
                     Travel(at) => (at, None),
@@ -1053,5 +1196,104 @@ impl Trainer {
             }
         };
         Ok(note)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Menyoo;
+    use pengvin_test::{PLAYER, Title};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const SET_INVINCIBLE: &str = "ENTITY::SET_ENTITY_INVINCIBLE";
+    const EXISTS: &str = "ENTITY::DOES_ENTITY_EXIST";
+
+    #[test]
+    fn script_thread_teardown_releases_only_live_god_mode_target() {
+        for alive in [true, false] {
+            let title = Title::start::<Menyoo>();
+            title.run(|| {
+                let host = title.host();
+                let game = host.game();
+                let player = game.player().unwrap();
+                let mut trainer = Trainer::default();
+                trainer
+                    .run(
+                        host,
+                        game,
+                        player,
+                        Action::GodMode(Some(true)),
+                        ActionSource::Menu,
+                    )
+                    .unwrap();
+                trainer.maintain(host, host.natives(), Some(player), 0.0);
+                assert!(title.world().player.invincible);
+                title.answer(EXISTS, move |args| {
+                    assert_eq!(args, PLAYER);
+                    [alive.into()]
+                });
+                trainer.shutdown(host);
+            });
+            let [a, b] = PLAYER;
+            let mut writes = vec![vec![a, b, 1]];
+            if alive {
+                writes.push(vec![a, b, 0]);
+            }
+            assert_eq!(title.calls(SET_INVINCIBLE), writes);
+            assert_eq!(title.world().player.invincible, !alive);
+        }
+    }
+
+    #[test]
+    fn off_thread_finalizer_does_not_attempt_gameplay_writes() {
+        use std::sync::Mutex;
+
+        struct Armed {
+            host: Host,
+            trainer: Mutex<Trainer>,
+        }
+
+        impl NativeMod for Armed {
+            fn init(host: Host) -> Result<Self, String> {
+                Ok(Self {
+                    host,
+                    trainer: Mutex::default(),
+                })
+            }
+
+            fn tick(&self, _: u32, _: f64, _: bool) {
+                let game = self.host.game();
+                let player = game.player().unwrap();
+                let mut trainer = self.trainer.lock().unwrap();
+                trainer
+                    .run(
+                        self.host,
+                        game,
+                        player,
+                        Action::GodMode(Some(true)),
+                        ActionSource::Menu,
+                    )
+                    .unwrap();
+                trainer.maintain(self.host, self.host.natives(), Some(player), 0.0);
+            }
+
+            fn shutdown(&self) {
+                self.trainer.lock().unwrap().shutdown(self.host);
+            }
+        }
+
+        let title = Title::start::<Armed>();
+        let writes = Arc::new(AtomicU64::new(0));
+        let retained = Arc::clone(&writes);
+        title.answer(SET_INVINCIBLE, move |_| {
+            retained.fetch_add(1, Relaxed);
+            []
+        });
+        title.frame();
+        assert_eq!(writes.load(Relaxed), 1);
+        drop(title);
+        assert_eq!(writes.load(Relaxed), 1);
     }
 }
