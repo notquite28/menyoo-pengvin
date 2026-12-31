@@ -1,11 +1,15 @@
+mod cash;
 mod gameplay;
 mod heat;
+mod karma;
 mod locations;
 mod macros;
 mod native_actions;
 mod preset;
 mod pursuit;
+mod relationship;
 mod spawn_seat;
+mod stock_stats;
 mod travel;
 mod waypoints;
 
@@ -32,6 +36,11 @@ enum Page {
     Main,
     Player,
     Health,
+    Movement,
+    BodyStats,
+    Cash,
+    Relationship,
+    CriminalProfile,
     Wanted,
     Vehicle,
     Spawner,
@@ -69,6 +78,11 @@ impl Page {
             Self::Main => "Main Menu",
             Self::Player => "Player",
             Self::Health => "Health & Recovery",
+            Self::Movement => "Movement & Physics",
+            Self::BodyStats => "Body & Stats",
+            Self::Cash => "Cash & BuckMe",
+            Self::Relationship => "Relationship & Karma",
+            Self::CriminalProfile => "Criminal Record & Karma",
             Self::Wanted => "Set Wanted Level",
             Self::Vehicle => "Vehicle",
             Self::Spawner => "Vehicle Spawner",
@@ -102,9 +116,48 @@ impl Page {
                 ("Toggle God Mode", Do(GodMode(None))),
                 ("Toggle Never Wanted", Do(NeverWanted(None))),
                 ("Health & Recovery", Open(Self::Health)),
+                ("Movement & Physics", Open(Self::Movement)),
                 ("Set Wanted Level", Open(Self::Wanted)),
                 ("Toggle Invisibility", Do(Invisibility)),
                 ("Wipe Heat", Do(WipeHeat)),
+                ("Body & Stats", Open(Self::BodyStats)),
+                ("Cash & BuckMe", Open(Self::Cash)),
+            ],
+            Self::BodyStats => &[
+                ("Read Attribute Ranks", Do(ReadAttributes)),
+                ("Max All Attributes", Do(MaxAttributes)),
+                ("Reset Attribute Ranks", Do(ResetAttributes)),
+                ("Relationship & Karma", Open(Self::Relationship)),
+            ],
+            Self::Relationship => &[
+                ("Read Relationship", Do(ReadRelationship)),
+                ("Set Relationship 25", Do(SetRelationship(25))),
+                ("Set Relationship 50", Do(SetRelationship(50))),
+                ("Set Relationship 75", Do(SetRelationship(75))),
+                ("Set Relationship 100", Do(SetRelationship(100))),
+                ("Lock Relationship", Do(ToggleRelationshipLock)),
+                ("Criminal Record & Karma", Open(Self::CriminalProfile)),
+            ],
+            Self::CriminalProfile => &[
+                ("Read Profile & Karma", Do(ReadKarma)),
+                ("Set Professional", Do(SetKarmaTier(0))),
+                ("Set Hardened", Do(SetKarmaTier(1))),
+                ("Set Violent", Do(SetKarmaTier(2))),
+                ("Set Psycho", Do(SetKarmaTier(3))),
+                ("Set Irredeemable", Do(SetKarmaTier(4))),
+                ("Clear Irredeemable", Do(ClearIrredeemable)),
+                ("Lock Profile & Karma", Do(ToggleKarmaLock)),
+            ],
+            Self::Cash => &[
+                ("Refresh Cash & BuckMe", Do(RefreshCash)),
+                ("Add $1,000 Pocket Cash", Do(AddPocket(1_000))),
+                ("Add $10,000 Pocket Cash", Do(AddPocket(10_000))),
+                ("Remove $1,000 Pocket Cash", Do(RemovePocket(1_000))),
+                ("Zero Pocket Cash", Do(ZeroPocket)),
+                ("Add $10,000 BuckMe", Do(AddBuckMe(10_000))),
+                ("Add $100,000 BuckMe", Do(AddBuckMe(100_000))),
+                ("Remove $10,000 BuckMe", Do(RemoveBuckMe(10_000))),
+                ("Zero BuckMe", Do(ZeroBuckMe)),
             ],
             Self::Health => &[
                 ("Heal & Refill", Do(Heal)),
@@ -115,6 +168,15 @@ impl Page {
                 ("Infinite Focus", Do(InfiniteFocus)),
                 ("Never Drown", Do(NeverDrown)),
                 ("Force Ragdoll", Do(ForceRagdoll)),
+            ],
+            Self::Movement => &[
+                ("Fast Run", Do(FastRun)),
+                ("Fast Swim", Do(FastSwim)),
+                ("No Ragdoll", Do(NoRagdoll)),
+                ("Unflinchable", Do(Unflinchable)),
+                ("Drunk Mode", Do(DrunkMode)),
+                ("Auto-Clean", Do(AutoClean)),
+                ("No Slow-Mo Cams", Do(NoSlowMo)),
             ],
             Self::Wanted => &[
                 ("Clear Pursuit", Do(SetWanted(0))),
@@ -195,6 +257,9 @@ struct Menu {
     focus_infinite: bool,
     never_drown: Option<bool>,
     clock_frozen: Option<bool>,
+    movement: [Option<bool>; 7],
+    relationship_locked: bool,
+    karma_locked: bool,
 }
 
 impl Menu {
@@ -214,6 +279,15 @@ impl Menu {
             Action::InfiniteFocus => Some(self.focus_infinite),
             Action::NeverDrown => self.never_drown,
             Action::FreezeClock => self.clock_frozen,
+            Action::FastRun => self.movement[0],
+            Action::FastSwim => self.movement[1],
+            Action::NoRagdoll => self.movement[2],
+            Action::Unflinchable => self.movement[3],
+            Action::DrunkMode => self.movement[4],
+            Action::AutoClean => self.movement[5],
+            Action::NoSlowMo => self.movement[6],
+            Action::ToggleRelationshipLock => Some(self.relationship_locked),
+            Action::ToggleKarmaLock => Some(self.karma_locked),
             _ => return None,
         })
     }
@@ -263,7 +337,11 @@ impl Menu {
                 Page::SavedLocations => self.visit(Page::Teleport),
                 Page::WaypointManager => self.back_to(Page::Teleport),
                 Page::WaypointPresets | Page::SavedWaypoints => self.back_to(Page::WaypointManager),
-                Page::Health | Page::Wanted => self.back_to(Page::Player),
+                Page::Relationship => self.back_to(Page::BodyStats),
+                Page::CriminalProfile => self.back_to(Page::Relationship),
+                Page::Health | Page::Movement | Page::BodyStats | Page::Cash | Page::Wanted => {
+                    self.back_to(Page::Player)
+                }
                 Page::WeatherPresets => self.visit(Page::World),
                 _ => self.visit(Page::Main),
             },
@@ -484,7 +562,17 @@ impl NativeMod for Menyoo {
     }
 
     fn tick(&self, _frame: u32, dt: f64, player_ready: bool) {
-        let (request, show_weapons, show_player, show_health, show_vehicle, show_world, seat) = {
+        let (
+            request,
+            show_weapons,
+            show_player,
+            show_health,
+            show_movement,
+            show_relationship,
+            show_vehicle,
+            show_world,
+            seat,
+        ) = {
             let mut menu = self.menu.lock().unwrap();
             if menu.open {
                 let input = self.host.input();
@@ -505,6 +593,8 @@ impl NativeMod for Menyoo {
                 menu.open && matches!(menu.page, Page::Weapons),
                 menu.open && matches!(menu.page, Page::Player),
                 menu.open && matches!(menu.page, Page::Health),
+                menu.open && matches!(menu.page, Page::Movement),
+                menu.open && matches!(menu.page, Page::Relationship | Page::CriminalProfile),
                 menu.open && matches!(menu.page, Page::Vehicle),
                 menu.open && matches!(menu.page, Page::World),
                 if std::mem::take(&mut menu.seat_ready) {
@@ -547,6 +637,8 @@ impl NativeMod for Menyoo {
             && !show_weapons
             && !show_player
             && !show_health
+            && !show_movement
+            && !show_relationship
             && !show_vehicle
             && !show_world
             && seat.is_none()
@@ -669,7 +761,7 @@ impl NativeMod for Menyoo {
         }
         // Skip player writes while the title is loading or switching characters.
         if ready {
-            trainer.maintain(natives, player, dt);
+            trainer.maintain(self.host, natives, player, dt);
         }
         if show_player {
             let invisible = player.and_then(|player| native_actions::invisible(natives, player));
@@ -695,6 +787,20 @@ impl NativeMod for Menyoo {
             menu.stamina = stamina;
             menu.focus_infinite = trainer.infinite_focus();
             menu.never_drown = never_drown;
+        }
+        if show_movement {
+            let mut movement = trainer.movement_toggles();
+            if let Some(level) =
+                player.and_then(|player| native_actions::drunk_level(natives, player))
+            {
+                movement[4] = Some(level > 0 || movement[4] == Some(true));
+            }
+            self.menu.lock().unwrap().movement = movement;
+        }
+        if show_relationship {
+            let mut menu = self.menu.lock().unwrap();
+            menu.relationship_locked = trainer.relationship_locked();
+            menu.karma_locked = trainer.karma_locked();
         }
         if show_vehicle {
             let vehicle = player.and_then(|player| player.vehicle());
@@ -898,6 +1004,8 @@ impl NativeMod for Menyoo {
         if menu.open {
             menu.close(self.host);
         }
+        drop(menu);
+        self.trainer.lock().unwrap().shutdown(self.host.natives());
     }
 }
 
@@ -1136,7 +1244,8 @@ mod tests {
         });
         title.answer("0x834CDF67555CB075", |_| []);
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN,
+            VK_DOWN, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1187,7 +1296,8 @@ mod tests {
             [1]
         });
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP, VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP,
+            VK_UP, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1223,8 +1333,8 @@ mod tests {
         });
         title.answer("0x376D4AEC811ACEE7", |_| [0]);
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP,
-            VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP,
+            VK_UP, VK_UP, VK_UP, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1267,7 +1377,7 @@ mod tests {
             []
         });
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1284,7 +1394,9 @@ mod tests {
         title.press(VK_BACK);
         title.press(VK_UP);
         title.press(VK_UP);
+        title.press(VK_UP);
         title.press(VK_RETURN);
+        title.press(VK_DOWN);
         title.press(VK_DOWN);
         title.press(VK_DOWN);
         title.press(VK_RETURN);
@@ -1317,7 +1429,7 @@ mod tests {
             []
         });
         for vk in [
-            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN,
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -1374,7 +1486,7 @@ mod tests {
             .host(|host| host.title_timestamp = 0)
             .start::<Menyoo>();
         title.world().player.wanted_level = 3;
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN] {
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
         assert_eq!(title.world().player.wanted_level, 3);
@@ -1401,7 +1513,7 @@ mod tests {
             []
         });
         title.world().player.wanted_level = 3;
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN] {
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
         assert!(
@@ -1602,7 +1714,7 @@ mod tests {
     #[test]
     fn player_invisibility_round_trips_through_the_menu() {
         let title = Title::start::<Menyoo>();
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_RETURN] {
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
         assert!(!title.world().player.visible);
@@ -1882,6 +1994,403 @@ mod tests {
         title.press(VK_RETURN);
         assert_eq!(state.load(Relaxed), 0);
         assert!(!title.draw().texts().contains(&"ON"));
+    }
+
+    fn open_movement(title: &Title) {
+        for vk in [
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+    }
+
+    #[test]
+    fn movement_toggles_apply_and_restore_native_effects() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let move_rate = Arc::new(AtomicU64::new(0));
+        let state = Arc::clone(&move_rate);
+        title.answer("0x5AF5C62EF7A407F0", move |args| {
+            state.store(args[2], Relaxed);
+            []
+        });
+        let cleared = Arc::new(AtomicU64::new(0));
+        let state = Arc::clone(&cleared);
+        title.answer("0xA61F8F084BE6748A", move |_| {
+            state.store(1, Relaxed);
+            []
+        });
+        title.answer("0xA95AB1D54ED7C88F", |_| []);
+        title.answer("0x16F545DA2066C11A", |_| []);
+        let original: Vec<(u32, bool)> = native_actions::NO_HIT_REACTIONS_FLAGS
+            .iter()
+            .map(|&(flag, when_on)| {
+                let value = match flag {
+                    26 => true,
+                    198 => false,
+                    _ => !when_on,
+                };
+                (flag, value)
+            })
+            .collect();
+        let flags = Arc::new(Mutex::new(original.clone()));
+        let reader = Arc::clone(&flags);
+        title.answer("0x376D4AEC811ACEE7", move |args| {
+            let flag = args[2] as u32;
+            [reader
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(id, on)| id == flag && on)
+                .into()]
+        });
+        let writer = Arc::clone(&flags);
+        title.answer("0x40BE3B9CE6EC01B3", move |args| {
+            let flag = args[2] as u32;
+            let on = args[3] != 0;
+            if let Some((_, value)) = writer
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|(id, _)| *id == flag)
+            {
+                *value = on;
+            }
+            []
+        });
+        title.answer("0xA4FB052CBF9330AA", |_| []);
+        title.answer("0x11F9F41C1A1C8E20", |_| []);
+        title.answer("0xBC408BA01CA9B0AA", |_| [0]);
+        title.answer("0x5A5BA7E8701DD98A", |_| []);
+        title.answer("0x597BAD5A9A7A26AA", |_| []);
+        title.answer("0x255BC181638DF889", |_| []);
+        title.answer("0xEBD9415696ACCF5C", |_| []);
+        title.answer("0xFDF5C2281251A7EC", |_| []);
+        title.answer("0xAC6FA54338A21472", |_| [u64::from(0.25_f32.to_bits())]);
+        title.answer("0xAF7AB7A9697D509F", |_| []);
+        open_movement(&title);
+        title.press(VK_RETURN);
+        assert_eq!(
+            move_rate.load(Relaxed),
+            u64::from(1.5_f32.to_bits()),
+            "Fast Run should set a 1.5x move rate"
+        );
+        assert!(title.draw().texts().contains(&"ON"));
+        title.world().player.swimming = true;
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert_eq!(
+            move_rate.load(Relaxed),
+            u64::from(1.6_f32.to_bits()),
+            "Fast Swim should set a 1.6x move rate while swimming"
+        );
+        title.press(VK_RETURN);
+        assert_eq!(cleared.load(Relaxed), 1);
+        title.world().player.swimming = false;
+        title.press(VK_UP);
+        title.press(VK_RETURN);
+        title.press(VK_DOWN);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .calls("0xA95AB1D54ED7C88F")
+                .iter()
+                .any(|args| args[2] == 0)
+        );
+        assert!(
+            title
+                .calls("0x16F545DA2066C11A")
+                .iter()
+                .any(|args| args[2] == 0)
+        );
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .calls("0xA95AB1D54ED7C88F")
+                .iter()
+                .any(|args| args[2] == 1)
+        );
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .calls("0x40BE3B9CE6EC01B3")
+                .iter()
+                .any(|args| { args[2] == 209 && args[3] == 1 })
+        );
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .calls("0xA4FB052CBF9330AA")
+                .iter()
+                .any(|args| { args[2] == 1 && args[3] == u64::from(2.0_f32.to_bits()) })
+        );
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .calls("0x11F9F41C1A1C8E20")
+                .iter()
+                .any(|args| args[..2] == pengvin_test::PLAYER)
+        );
+        title.press(VK_DOWN);
+        title.world().vehicle = Some(pengvin_test::Vehicle {
+            dirt: 1.0,
+            ..Default::default()
+        });
+        title.press(VK_RETURN);
+        for native in [
+            "0x5A5BA7E8701DD98A",
+            "0x597BAD5A9A7A26AA",
+            "0x255BC181638DF889",
+            "0xEBD9415696ACCF5C",
+        ] {
+            assert!(
+                title
+                    .calls(native)
+                    .iter()
+                    .any(|args| args[..2] == pengvin_test::PLAYER),
+                "{native} should clean the player"
+            );
+        }
+        assert!(
+            title
+                .calls("0xFDF5C2281251A7EC")
+                .iter()
+                .any(|args| { args[..2] == pengvin_test::PLAYER && args[2] == 17 })
+        );
+        assert_eq!(title.world().vehicle.as_ref().unwrap().dirt, 0.0);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .calls("0xAF7AB7A9697D509F")
+                .iter()
+                .any(|args| args[0] == u64::from(1.0_f32.to_bits()))
+        );
+        for _ in 0..3 {
+            title.press(VK_UP);
+        }
+        title.press(VK_RETURN);
+        assert_eq!(*flags.lock().unwrap(), original);
+    }
+
+    #[test]
+    fn drunk_mode_toggles_from_effective_state_and_reapplies() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let level = Arc::new(AtomicU64::new(2));
+        let read = Arc::clone(&level);
+        title.answer("0xBC408BA01CA9B0AA", move |_| [read.load(Relaxed)]);
+        let write = Arc::clone(&level);
+        title.answer("0xA4FB052CBF9330AA", move |_| {
+            write.store(2, Relaxed);
+            []
+        });
+        let reset = Arc::clone(&level);
+        title.answer("0x11F9F41C1A1C8E20", move |_| {
+            reset.store(0, Relaxed);
+            []
+        });
+        open_movement(&title);
+        for _ in 0..4 {
+            title.press(VK_DOWN);
+        }
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!(level.load(Relaxed), 0);
+        assert!(!title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!(level.load(Relaxed), 2);
+        level.store(0, Relaxed);
+        title.wait(400);
+        assert_eq!(level.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn karma_profile_sets_tiers_clears_irredeemable_and_restores_lock() {
+        use std::sync::Mutex;
+        let title = Title::start::<Menyoo>();
+        title.answer("0x26A8372BB81C7A4F", |_| [0]);
+        title.answer("0x6BB683FC651CCE47", |_| [0x072B_3FF4]);
+        let state = Arc::new(Mutex::new((0.0_f32, 0_i32)));
+        let read = Arc::clone(&state);
+        title.answer("0xDBC5FD94E329B1B7", move |_| {
+            let (score, _) = *read.lock().unwrap();
+            [u64::from(score.to_bits())]
+        });
+        let read = Arc::clone(&state);
+        title.answer("0x8E7E5529D775CC9F", move |_| {
+            [read.lock().unwrap().1 as u64]
+        });
+        title.answer("0x6FD083FFCF8D1155", |_| [7]);
+        let write = Arc::clone(&state);
+        title.answer("0x4FA3A918D3A62600", move |args| {
+            write.lock().unwrap().0 = f32::from_bits(args[1] as u32);
+            []
+        });
+        let write = Arc::clone(&state);
+        title.answer("0xB99BA0E3611EFFBB", move |args| {
+            write.lock().unwrap().1 = args[1] as i32;
+            []
+        });
+        let set = |tier: i32| {
+            title
+                .run(|| {
+                    let host = title.host();
+                    let player = host.game().player().unwrap();
+                    karma::set_tier(host.natives(), player, tier)
+                })
+                .unwrap()
+        };
+        assert_eq!(set(0).score, 0.0);
+        assert_eq!(state.lock().unwrap().1, 0);
+        assert_eq!(set(1).score, -26.0);
+        assert_eq!(set(4).condition, 3);
+        let cleared = title
+            .run(|| {
+                let host = title.host();
+                let player = host.game().player().unwrap();
+                karma::clear_irredeemable(host.natives(), player)
+            })
+            .unwrap();
+        assert_eq!((cleared.score, cleared.condition), (0.0, 0));
+        *state.lock().unwrap() = (-56.0, 0);
+        title.run(|| {
+            let host = title.host();
+            let player = host.game().player().unwrap();
+            let profile = karma::read(host.natives(), player).unwrap();
+            let lock = karma::lock(profile);
+            *state.lock().unwrap() = (0.0, 0);
+            karma::restore(host.natives(), lock).unwrap();
+        });
+        assert_eq!(*state.lock().unwrap(), (-56.0, 0));
+    }
+
+    #[test]
+    fn cash_page_reads_live_pocket_buckme_and_stash_balances() {
+        let title = Title::start::<Menyoo>();
+        title.answer("0x5C09919CEC2DCB5D", |_| [0xC000_0002]);
+        title.answer("0xF130826A5222E183", |args| {
+            assert_eq!(args[0], 0xC000_0002);
+            assert_eq!(args[1], 0x7C40_7083);
+            let amount = match args[2] {
+                0x96F2_DE61 => 1250,
+                0x545A_A73A => 450000,
+                0xA176_8710 => 75,
+                pathset => panic!("unexpected pathset {pathset:#x}"),
+            };
+            [amount]
+        });
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert_eq!(
+            title.take_toasts(),
+            ["Pocket $1250 | BuckMe $450000 | Stash $75"]
+        );
+        assert!(title.draw().texts().contains(&"Cash and BuckMe refreshed"));
+    }
+
+    #[test]
+    fn cash_page_exposes_guarded_add_remove_and_zero_actions() {
+        let title = Title::start::<Menyoo>();
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(
+            title
+                .draw()
+                .texts()
+                .iter()
+                .any(|line| line.contains("Cash editing is unavailable"))
+        );
+    }
+
+    #[test]
+    fn body_stats_page_reads_maxes_and_resets_attributes() {
+        use std::sync::Mutex;
+        let title = Title::start::<Menyoo>();
+        let attrs = Arc::new(Mutex::new([25i32; 13]));
+        let reading = Arc::clone(&attrs);
+        title.answer("0xD6FBF21F5B371DC1", move |args| {
+            let attribute = args[2] as u32;
+            let index = stock_stats::ATTRIBUTES
+                .iter()
+                .position(|&(id, _)| id == attribute)
+                .expect("known attribute");
+            [reading.lock().unwrap()[index] as u64]
+        });
+        let writing = Arc::clone(&attrs);
+        title.answer("0xA2B82B1AA25ED1FD", move |args| {
+            let attribute = args[2] as u32;
+            let index = stock_stats::ATTRIBUTES
+                .iter()
+                .position(|&(id, _)| id == attribute)
+                .expect("known attribute");
+            writing.lock().unwrap()[index] = args[3] as i32;
+            []
+        });
+        let resetting = Arc::clone(&attrs);
+        title.answer("0x89BDC75BE9528797", move |_| {
+            *resetting.lock().unwrap() = [50i32; 13];
+            []
+        });
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        let toast = title.take_toasts().pop().unwrap();
+        assert!(toast.contains("Health 25") && toast.contains("Muscle 25"));
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Attributes raised"));
+        assert!(attrs.lock().unwrap().iter().all(|&rank| rank == 100));
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Attribute ranks reset"));
+        assert!(attrs.lock().unwrap().iter().all(|&rank| rank == 50));
+    }
+
+    #[test]
+    fn max_attributes_requires_every_rank_to_read_back_at_100() {
+        use std::sync::Mutex;
+        let title = Title::start::<Menyoo>();
+        let attrs = Arc::new(Mutex::new([25i32; 13]));
+        let reading = Arc::clone(&attrs);
+        title.answer("0xD6FBF21F5B371DC1", move |args| {
+            let attribute = args[2] as u32;
+            let index = stock_stats::ATTRIBUTES
+                .iter()
+                .position(|&(id, _)| id == attribute)
+                .expect("known attribute");
+            [reading.lock().unwrap()[index] as u64]
+        });
+        let writing = Arc::clone(&attrs);
+        title.answer("0xA2B82B1AA25ED1FD", move |args| {
+            let attribute = args[2] as u32;
+            let index = stock_stats::ATTRIBUTES
+                .iter()
+                .position(|&(id, _)| id == attribute)
+                .expect("known attribute");
+            if index < 6 {
+                writing.lock().unwrap()[index] = args[3] as i32;
+            }
+            []
+        });
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .iter()
+                .any(|line| line.contains("The game refused the attribute changes"))
+        );
     }
 
     #[test]

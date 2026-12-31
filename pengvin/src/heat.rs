@@ -384,7 +384,7 @@ mod tests {
         title.answer("0x8173B594DC070A03", |_| []);
         HEAT_READABLE.set(false);
         title.world().player.wanted_level = 3;
-        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN] {
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
         title.wait(1100);

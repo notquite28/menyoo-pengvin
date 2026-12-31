@@ -1,6 +1,21 @@
 use pengvin_kit::pengvin_mod::hooks::Natives;
 use pengvin_kit::prelude::{Player, Vehicle};
 
+pub const NO_HIT_REACTIONS_FLAGS: &[(u32, bool)] = &[
+    (26, true),
+    (47, true),
+    (59, true),
+    (198, false),
+    (209, true),
+    (210, true),
+    (227, true),
+    (242, true),
+    (272, true),
+    (273, true),
+    (310, false),
+    (317, true),
+];
+
 pub fn heal_and_refill(natives: Natives, player: Player) -> Result<&'static str, &'static str> {
     player.set_health(
         player
@@ -24,7 +39,7 @@ pub fn heal_and_refill(natives: Natives, player: Player) -> Result<&'static str,
             armor &= unsafe {
                 natives.call_void(
                     0xC335_7AF4_A6E5_DEC9,
-                    &[a, b, maximum & u64::from(u32::MAX), zone.into()],
+                    &[a, b, maximum & u64::from(u32::MAX), zone],
                 )
             };
         }
@@ -48,17 +63,42 @@ pub fn refill_stamina(natives: Natives, player: Player) -> bool {
     }
 }
 
-pub fn ped_flag(natives: Natives, player: Player, flag: u32) -> Option<bool> {
-    let [a, b] = player.cells();
+pub fn ped_flag_cells(natives: Natives, [a, b]: [u64; 2], flag: u32) -> Option<bool> {
     // SAFETY: GET_PED_CONFIG_FLAG takes the live ped cells and a documented flag index.
     unsafe { natives.call::<1>(0x376D_4AEC_811A_CEE7, &[a, b, flag.into()]) }
         .map(|[on]| on as u8 != 0)
 }
 
-pub fn set_ped_flag(natives: Natives, player: Player, flag: u32, on: bool) -> bool {
-    let [a, b] = player.cells();
+pub fn set_ped_flag_cells(natives: Natives, [a, b]: [u64; 2], flag: u32, on: bool) -> bool {
     // SAFETY: SET_PED_CONFIG_FLAG takes the live ped cells, a documented flag index and BOOL.
     unsafe { natives.call_void(0x40BE_3B9C_E6EC_01B3, &[a, b, flag.into(), on.into()]) }
+}
+
+pub fn ped_flag(natives: Natives, player: Player, flag: u32) -> Option<bool> {
+    ped_flag_cells(natives, player.cells(), flag)
+}
+
+pub fn set_ped_flag(natives: Natives, player: Player, flag: u32, on: bool) -> bool {
+    set_ped_flag_cells(natives, player.cells(), flag, on)
+}
+
+pub fn snapshot_ped_flags_cells(
+    natives: Natives,
+    cells: [u64; 2],
+    flags: &[(u32, bool)],
+) -> Option<Vec<(u32, bool)>> {
+    flags
+        .iter()
+        .map(|&(flag, _)| ped_flag_cells(natives, cells, flag).map(|on| (flag, on)))
+        .collect()
+}
+
+pub fn restore_ped_flags_cells(natives: Natives, cells: [u64; 2], flags: &[(u32, bool)]) -> bool {
+    let mut ok = true;
+    for &(flag, on) in flags {
+        ok &= set_ped_flag_cells(natives, cells, flag, on);
+    }
+    ok
 }
 
 pub fn unstick(natives: Natives, player: Player) -> bool {
@@ -153,6 +193,95 @@ pub fn set_invisible(natives: Natives, player: Player, enabled: bool) -> bool {
     let [a, b] = player.cells();
     // SAFETY: SET_ENTITY_VISIBLE takes the player's two reference cells and visibility.
     unsafe { natives.call_void(0x37B2_7ED0_E86B_4B03, &[a, b, (!enabled).into()]) }
+}
+
+pub fn set_move_rate(natives: Natives, player: Player, rate: f32) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: SET_PED_MOVE_RATE_OVERRIDE takes the ped handle and a finite float.
+    unsafe { natives.call_void(0x5AF5_C62E_F7A4_07F0, &[a, b, u64::from(rate.to_bits())]) }
+}
+
+pub fn clear_move_rate_cells(natives: Natives, [a, b]: [u64; 2]) -> bool {
+    // SAFETY: _CLEAR_PED_MOVE_RATE_OVERRIDE takes only the ped handle.
+    unsafe { natives.call_void(0xA61F_8F08_4BE6_748A, &[a, b]) }
+}
+
+pub fn clear_move_rate(natives: Natives, player: Player) -> bool {
+    clear_move_rate_cells(natives, player.cells())
+}
+
+pub fn set_ragdoll_cells(natives: Natives, [a, b]: [u64; 2], enabled: bool) -> bool {
+    let value = u64::from(enabled);
+    // SAFETY: both verified natives take a live ped handle and a BOOL.
+    let first = unsafe { natives.call_void(0xA95A_B1D5_4ED7_C88F, &[a, b, value]) };
+    let second = unsafe { natives.call_void(0x16F5_45DA_2066_C11A, &[a, b, value]) };
+    first && second
+}
+
+pub fn set_ragdoll(natives: Natives, player: Player, enabled: bool) -> bool {
+    set_ragdoll_cells(natives, player.cells(), enabled)
+}
+
+pub fn apply_unflinchable_cells(natives: Natives, cells: [u64; 2], enabled: bool) -> bool {
+    let mut ok = true;
+    for &(flag, when_on) in NO_HIT_REACTIONS_FLAGS {
+        let value = if enabled { when_on } else { !when_on };
+        ok &= set_ped_flag_cells(natives, cells, flag, value);
+    }
+    ok
+}
+
+pub fn drunk_level(natives: Natives, player: Player) -> Option<i32> {
+    let [a, b] = player.cells();
+    // SAFETY: _GET_PED_DRUNK_LEVEL takes the ped handle and returns an int.
+    unsafe { natives.call::<1>(0xBC40_8BA0_1CA9_B0AA, &[a, b]) }.map(|[value]| value as i32)
+}
+
+pub fn set_drunk_cells(natives: Natives, [a, b]: [u64; 2], enabled: bool) -> bool {
+    if enabled {
+        // SAFETY: _SET_PED_DRUNKNESS takes the ped handle, BOOL and float level.
+        unsafe {
+            natives.call_void(
+                0xA4FB_052C_BF93_30AA,
+                &[a, b, 1, u64::from(2.0_f32.to_bits())],
+            )
+        }
+    } else {
+        // SAFETY: _RESET_PED_DRUNKNESS takes only the ped handle.
+        unsafe { natives.call_void(0x11F9_F41C_1A1C_8E20, &[a, b]) }
+    }
+}
+
+pub fn set_drunk(natives: Natives, player: Player, enabled: bool) -> bool {
+    set_drunk_cells(natives, player.cells(), enabled)
+}
+
+pub fn clean_player(natives: Natives, player: Player) {
+    let [a, b] = player.cells();
+    // Zone 17 is the whole-body zone game scripts pass to _CLEAR_PED_WEAR_DECALS_BY_ZONE
+    // with ClearPedBloodDamage and ClearPedEnvDirt when resetting the player's look
+    // (vi-natives PED/_ClearPedWearDecalsByZone.md).
+    // SAFETY: each verified native takes the live player handle, with no other arguments
+    // except the body zone for the decal sweep.
+    unsafe {
+        let _ = natives.call_void(0x5A5B_A7E8_701D_D98A, &[a, b]);
+        let _ = natives.call_void(0x597B_AD5A_9A7A_26AA, &[a, b]);
+        let _ = natives.call_void(0x255B_C181_638D_F889, &[a, b]);
+        let _ = natives.call_void(0xEBD9_4156_96AC_CF5C, &[a, b]);
+        let _ = natives.call_void(0xFDF5_C228_1251_A7EC, &[a, b, 17]);
+    }
+}
+
+pub fn script_time_scale(natives: Natives) -> Option<f32> {
+    // SAFETY: zero-argument script-thread query returning one float.
+    unsafe { natives.call::<1>(0xAC6F_A543_38A2_1472, &[]) }
+        .map(|[bits]| f32::from_bits(bits as u32))
+        .filter(|value| value.is_finite())
+}
+
+pub fn set_time_scale(natives: Natives, scale: f32) -> bool {
+    // SAFETY: SET_TIME_SCALE takes one finite float cell.
+    unsafe { natives.call_void(0xAF7A_B7A9_697D_509F, &[u64::from(scale.to_bits())]) }
 }
 
 pub fn doors_locked(natives: Natives, vehicle: Vehicle) -> Option<bool> {
