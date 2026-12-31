@@ -1,15 +1,11 @@
 use pengvin_kit::pengvin_mod::hooks::{Memory, Natives};
-use pengvin_kit::pengvin_mod::vehicles::VEHICLES;
 use pengvin_kit::prelude::{Host, Player, Vec3};
-use std::path::Path;
 
-use crate::preset;
-use crate::spawn_position::Placement;
 use crate::spawn_seat;
 
 const TITLE_TIMESTAMP: u32 = 1_794_606_036;
-const GET_VEHICLE_DIRT: u64 = 0x08DE_C777_10F8_6AAA;
-const CAN_BE_DAMAGED: u64 = 0x0D0F_FA02_8A20_618C;
+const GET_FUEL_COMP: usize = 0x0505_72A0;
+const REFILL_FUEL_TANK: usize = 0x03D2_E580;
 
 // GTA VI 1.0.2.1 functions from the installed Menyoo DX12 RVA table.
 const GET_VEH_MOD_COMP: usize = 0x04E6_8150;
@@ -51,12 +47,16 @@ fn title_base(host: Host, max_rva: usize) -> Option<usize> {
 
 fn read_u32(memory: Memory, address: usize) -> Option<u32> {
     let mut bytes = [0; 4];
-    memory.read(address, &mut bytes).then_some(u32::from_le_bytes(bytes))
+    memory
+        .read(address, &mut bytes)
+        .then_some(u32::from_le_bytes(bytes))
 }
 
 fn read_u64(memory: Memory, address: usize) -> Option<u64> {
     let mut bytes = [0; 8];
-    memory.read(address, &mut bytes).then_some(u64::from_le_bytes(bytes))
+    memory
+        .read(address, &mut bytes)
+        .then_some(u64::from_le_bytes(bytes))
 }
 
 fn read_u8(memory: Memory, address: usize) -> Option<u8> {
@@ -166,7 +166,11 @@ fn clear_plate_override(memory: Memory, base: usize, mod_comp: usize) {
     #[repr(C, align(8))]
     struct Query([u8; 0x38]);
     let mut query = Query([0; 0x38]);
-    let Some(_) = call(memory, base + PLATE_ATTR_QUERY_INIT, &[query.0.as_mut_ptr() as u64]) else {
+    let Some(_) = call(
+        memory,
+        base + PLATE_ATTR_QUERY_INIT,
+        &[query.0.as_mut_ptr() as u64],
+    ) else {
         return;
     };
     let found = call(
@@ -263,7 +267,43 @@ pub(crate) fn set_plate_text(
     Ok("License plate set")
 }
 
-// Saved preset plate restoration is handled by the plate prompt in the Vehicle menu.
+pub(crate) fn refuel(host: Host, player: Player) -> Result<(), &'static str> {
+    let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
+    let entity = spawn_seat::vehicle_entity_for_cells(host, vehicle.cells())
+        .ok_or("Could not locate the occupied vehicle")?;
+    refuel_entity(host, entity)
+}
+
+fn refuel_entity(host: Host, entity: usize) -> Result<(), &'static str> {
+    let base =
+        title_base(host, GET_FUEL_COMP).ok_or("Refuel is unavailable on this title build")?;
+    let memory = host.memory();
+    let id = read_u32(memory, entity + ENTITY_ID_OFF as usize)
+        .filter(|&id| id != 0)
+        .ok_or("Vehicle entity unavailable")?;
+    let comp = call(memory, base + GET_FUEL_COMP, &[id.into()])
+        .filter(|&ptr| ptr > 0x10000)
+        .ok_or("This vehicle has no fuel system")? as usize;
+    let count = read_u32(memory, comp + 0xC4)
+        .filter(|count| (1..=16).contains(count))
+        .ok_or("Fuel tanks unavailable")?;
+    let tanks = read_u64(memory, comp + 0xC8)
+        .filter(|&ptr| ptr > 0x10000)
+        .ok_or("Fuel tanks unavailable")?;
+    for index in 0..u64::from(count) {
+        let tank = tanks + index * 0x14;
+        call(memory, base + REFILL_FUEL_TANK, &[tank])
+            .ok_or("The game refused to refill a fuel tank")?;
+        let capacity = read_u32(memory, tank as usize).map(f32::from_bits);
+        let current = read_u32(memory, tank as usize + 4).map(f32::from_bits);
+        if !matches!((current, capacity), (Some(cur), Some(max)) if
+            max.is_finite() && max > 0.0 && cur.is_finite() && (max - cur).abs() <= 0.01)
+        {
+            return Err("A fuel tank did not reach full");
+        }
+    }
+    Ok(())
+}
 
 fn unlock_vehicle(host: Host, vehicle: usize) {
     let Some(base) = title_base(host, SCRIPT_HANDLE_RVA.max(VEH_UNLOCK_RVA)) else {
@@ -275,11 +315,7 @@ fn unlock_vehicle(host: Host, vehicle: usize) {
     if unsafe {
         memory.call_win64(
             base + SCRIPT_HANDLE_RVA,
-            &[
-                vehicle as u64,
-                handle.0.as_mut_ptr() as u64,
-                2,
-            ],
+            &[vehicle as u64, handle.0.as_mut_ptr() as u64, 2],
         )
     }
     .is_err()
@@ -316,7 +352,9 @@ fn seat_player_native(natives: Natives, player: Player, vehicle: [u64; 2]) {
 }
 
 fn player_is_in(player: Player, vehicle: [u64; 2]) -> bool {
-    player.vehicle().is_some_and(|current| current.cells() == vehicle)
+    player
+        .vehicle()
+        .is_some_and(|current| current.cells() == vehicle)
 }
 
 fn internal_driver_seat(host: Host, entity: usize) -> Option<u8> {
@@ -425,90 +463,13 @@ pub(crate) fn steal_nearest_car(
         seat_player_native(natives, player, target.cells);
         if player_is_in(player, target.cells) || warp_with_internal(host, player, target) {
             unsafe {
-                natives.call_void(
-                    ENGINE_ON,
-                    &[target.cells[0], target.cells[1], 1, 1, 0],
-                );
+                natives.call_void(ENGINE_ON, &[target.cells[0], target.cells[1], 1, 1, 0]);
             }
             return Ok("Stole nearest vehicle");
         }
         last_error = "Could not enter the nearest vehicle";
     }
     Err(last_error)
-}
-
-fn safe_stem(name: &str) -> Result<String, &'static str> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 48 {
-        return Err("Enter a preset name (1-48 characters)");
-    }
-    if !name
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '-' | '_'))
-    {
-        return Err("Use letters, numbers, spaces, hyphens or underscores");
-    }
-    Ok(name.to_owned())
-}
-
-pub(crate) fn save_current_vehicle(
-    host: Host,
-    natives: Natives,
-    player: Player,
-    name: &str,
-) -> Result<String, &'static str> {
-    let name = safe_stem(name)?;
-    let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
-    let cells = vehicle.cells();
-    let model = vehicle.model().ok_or("Vehicle model unavailable")?;
-    let catalog_vehicle = VEHICLES
-        .iter()
-        .find(|entry| entry.key as u32 == model)
-        .ok_or("This vehicle model is not in the catalog")?;
-    let road = Placement::for_vehicle(catalog_vehicle) == Placement::Road;
-    let dirt = unsafe { natives.call::<1>(GET_VEHICLE_DIRT, &cells) }
-        .map(|[bits]| f32::from_bits(bits as u32))
-        .filter(|dirt| dirt.is_finite())
-        .map(|dirt| dirt.clamp(0.0, 1.0));
-    let invincible = unsafe { natives.call::<1>(CAN_BE_DAMAGED, &cells) }
-        .map(|[damaged]| damaged as u8 == 0);
-    let bulletproof = road
-        .then(|| preset::bulletproof_tires(natives, cells))
-        .flatten();
-    let mut map = serde_json::Map::new();
-    map.insert("name".into(), name.clone().into());
-    map.insert(
-        "hash64".into(),
-        format!("0x{:016x}", catalog_vehicle.key).into(),
-    );
-    map.insert("model_name".into(), catalog_vehicle.model.into());
-    if let Some(dirt) = dirt {
-        map.insert("dirt_level".into(), dirt.into());
-    }
-    if let Some(invincible) = invincible {
-        map.insert("invincible".into(), invincible.into());
-    }
-    if let Some(bulletproof) = bulletproof {
-        map.insert("bulletproof_tires".into(), bulletproof.into());
-    }
-    // Windows Menyoo applies a replacement plate and enables all neon channels if omitted.
-    map.insert("plate_text".into(), "".into());
-    map.insert("neon_channels".into(), 0.into());
-    if road {
-        // Unknown state must not cause either loader to remove a tracker.
-        let disabled = matches!(crate::native_actions::tracker(natives, cells), Ok(None));
-        map.insert("disable_tracker".into(), disabled.into());
-    }
-    let dir = Path::new(host.data_dir()).join("Vehicles");
-    std::fs::create_dir_all(&dir).map_err(|_| "Could not create the Vehicles folder")?;
-    let path = dir.join(format!("{name}.json"));
-    if path.exists() {
-        return Err("A saved vehicle with that name already exists");
-    }
-    let text = serde_json::to_string_pretty(&serde_json::Value::Object(map))
-        .map_err(|_| "Could not encode the vehicle preset")?;
-    std::fs::write(&path, text).map_err(|_| "Could not write the vehicle preset")?;
-    Ok(format!("Saved {name} (restart to list it in Saved Vehicles)"))
 }
 
 #[cfg(test)]
@@ -526,14 +487,6 @@ mod tests {
         let sso = plate_sso(*b"ABC  XYZ");
         assert_eq!(&sso[..8], b"ABC  XYZ");
         assert_eq!(sso[15], 0x88);
-    }
-
-    #[test]
-    fn saved_vehicle_names_reject_paths_and_blank_names() {
-        assert_eq!(safe_stem("  Night Run  "), Ok("Night Run".into()));
-        assert!(safe_stem("../bad").is_err());
-        assert!(safe_stem(" + ").is_err());
-        assert!(safe_stem(" ").is_err());
     }
 
     #[test]
@@ -574,8 +527,9 @@ mod tests {
         unsafe extern "C" fn read(address: usize, out: *mut u8, len: usize) -> bool {
             let out = unsafe { std::slice::from_raw_parts_mut(out, len) };
             match address {
-                a if a == BASE + 0x0ABB_E8C8 && len == 8 => out
-                    .copy_from_slice(&(POOL_OBJ as u64).to_le_bytes()),
+                a if a == BASE + 0x0ABB_E8C8 && len == 8 => {
+                    out.copy_from_slice(&(POOL_OBJ as u64).to_le_bytes())
+                }
                 a if a == POOL_OBJ && len == 0x38 => {
                     out[0..8].copy_from_slice(&(STORAGE as u64).to_le_bytes());
                     out[8..12].copy_from_slice(&0x100u32.to_le_bytes());
@@ -583,7 +537,9 @@ mod tests {
                     out[0x28..0x30].copy_from_slice(&(FLAGS as u64).to_le_bytes());
                     out[0x30..0x34].copy_from_slice(&0x1FFFFu32.to_le_bytes());
                 }
-                a if a == BASE + SCRIPT_HANDLE_RVA && len == 35 => out.copy_from_slice(&HANDLE_CODE),
+                a if a == BASE + SCRIPT_HANDLE_RVA && len == 35 => {
+                    out.copy_from_slice(&HANDLE_CODE)
+                }
                 a if a == BASE + 0x0AB5_6E38 && len == 8 => {
                     out.copy_from_slice(&(PED as u64).to_le_bytes());
                 }
@@ -627,7 +583,11 @@ mod tests {
             let args = unsafe { std::slice::from_raw_parts(args, len) };
             let value = match address.checked_sub(BASE) {
                 Some(SCRIPT_HANDLE_RVA) if len == 3 => {
-                    let [a, b] = if args[0] == PED as u64 { PLAYER } else { HANDLE };
+                    let [a, b] = if args[0] == PED as u64 {
+                        PLAYER
+                    } else {
+                        HANDLE
+                    };
                     let out = args[1] as *mut u64;
                     unsafe {
                         out.write(a);
@@ -677,7 +637,11 @@ mod tests {
         });
         title.answer("0x00C5E83C65A878C9", |args| {
             assert_eq!(args, [MODEL]);
-            [if CANDIDATE.get() == Candidate::SeatlessModel { 0 } else { 4 }]
+            [if CANDIDATE.get() == Candidate::SeatlessModel {
+                0
+            } else {
+                4
+            }]
         });
         title.answer("0x8F49AC9944BF22DD", |_| [0, 0]);
         title.answer("0x61E3F9C208A4F29D", |_| {
@@ -784,7 +748,9 @@ mod tests {
                     out[0x28..0x30].copy_from_slice(&(FLAGS as u64).to_le_bytes());
                     out[0x30..0x34].copy_from_slice(&0x1FFFFu32.to_le_bytes());
                 }
-                a if a == BASE + SCRIPT_HANDLE_RVA && len == 35 => out.copy_from_slice(&HANDLE_CODE),
+                a if a == BASE + SCRIPT_HANDLE_RVA && len == 35 => {
+                    out.copy_from_slice(&HANDLE_CODE)
+                }
                 // The bulk flags read and slot 1's flag are unreadable. Slot 0's kind is also unreadable.
                 a if [FLAGS, FLAGS + 8, FLAGS + 12].contains(&a) && len == 4 => {
                     out.copy_from_slice(&0x1FFFFu32.to_le_bytes());
@@ -886,7 +852,8 @@ mod tests {
                 set_plate_text(host, player, REQUEST)
             })
         };
-        for (update, dirty, synced) in [(Update::Immediate, 0, true), (Update::Deferred, 1, false)] {
+        for (update, dirty, synced) in [(Update::Immediate, 0, true), (Update::Deferred, 1, false)]
+        {
             UPDATE.set(update);
             DIRTY.set(1 - dirty);
             SYNCED.set(false);
@@ -905,69 +872,11 @@ mod tests {
         ] {
             UPDATE.set(update);
             SYNCED.set(false);
-            assert_eq!(set_plate(), Err("The game refused the license plate change"));
+            assert_eq!(
+                set_plate(),
+                Err("The game refused the license plate change")
+            );
             assert!(!SYNCED.get());
         }
-    }
-
-    #[test]
-    fn save_current_vehicle_writes_a_loadable_preset() {
-        use pengvin_kit::prelude::Kit;
-        use pengvin_test::{Title, VEHICLE, Vehicle};
-        use std::cell::Cell;
-        thread_local! {
-            static TRACKER: Cell<u64> = const { Cell::new(0x8BC8_BE8D) };
-        }
-        let title = Title::start::<crate::Menyoo>();
-        title.world().vehicle = Some(Vehicle {
-            dirt: 0.25,
-            ..Vehicle::default()
-        });
-        title.world().vehicle.as_mut().unwrap().body.model = 0x9E76_DE37;
-        title.answer("0x08DEC77710F86AAA", |_| [u64::from(0.25_f32.to_bits())]);
-        title.answer("0x0D0FFA028A20618C", |_| [1]);
-        title.answer("0x04A118052839F2CC", |_| [1]);
-        title.answer("0x5F92584040AFFA8B", |args| {
-            assert_eq!(args, [VEHICLE[0], VEHICLE[1], 0x8C57_0222]);
-            [TRACKER.get()]
-        });
-        let save = |name| {
-            title.run(|| {
-                let host = title.host();
-                let player = host.game().player().unwrap();
-                save_current_vehicle(host, host.natives(), player, name)
-            })
-        };
-        let result = save("Night Run");
-        assert_eq!(
-            result.unwrap(),
-            "Saved Night Run (restart to list it in Saved Vehicles)"
-        );
-        let path = title.data_dir().join("Vehicles/Night Run.json");
-        let entry = preset::load(path.parent().unwrap(), |err| panic!("{err}"))
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        assert_eq!(entry.label, "Night Run [Bravado Banshee]");
-        assert_eq!(entry.vehicle.key, 0x4892_BE1F_9E76_DE37);
-        assert_eq!(entry.options.disable_tracker, Some(false));
-        let load_json = |path| {
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
-        };
-        let saved = load_json(path);
-        assert_eq!(saved["dirt_level"], serde_json::json!(0.25));
-        assert_eq!(saved["plate_text"], "");
-        assert_eq!(saved["neon_channels"], 0);
-
-        TRACKER.set(0);
-        save("Tracker Removed").unwrap();
-        let removed = load_json(title.data_dir().join("Vehicles/Tracker Removed.json"));
-        assert_eq!(removed["disable_tracker"], true);
-
-        TRACKER.set(u64::from(u32::MAX));
-        save("Tracker Unreadable").unwrap();
-        let unknown = load_json(title.data_dir().join("Vehicles/Tracker Unreadable.json"));
-        assert_eq!(unknown["disable_tracker"], false);
     }
 }

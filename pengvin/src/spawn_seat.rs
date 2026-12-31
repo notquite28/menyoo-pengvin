@@ -124,15 +124,16 @@ impl LiveSlot {
     }
 
     fn cells(self, memory: Memory, handle_fn: usize) -> Option<[u64; 2]> {
-        if bytes::<1>(memory, self.entity.checked_add(0x30)?)? != [2]
-            || !self.is_current(memory)
-        {
+        if bytes::<1>(memory, self.entity.checked_add(0x30)?)? != [2] || !self.is_current(memory) {
             return None;
         }
         let mut guid = VehicleRef([0; 2]);
         // SAFETY: the checked title pool entity and aligned output cells.
         unsafe {
-            memory.call_win64(handle_fn, &[self.entity as u64, guid.0.as_mut_ptr() as u64, 2])
+            memory.call_win64(
+                handle_fn,
+                &[self.entity as u64, guid.0.as_mut_ptr() as u64, 2],
+            )
         }
         .ok()?;
         (guid.0[0] != 0 && self.is_current(memory)).then_some(guid.0)
@@ -196,8 +197,7 @@ pub(crate) fn nearby_vehicles(
             continue;
         }
         // SAFETY: the newly resolved live vehicle cells plus the coords flag.
-        let Some([xy, z]) = (unsafe { natives.call::<2>(COORDS, &[cells[0], cells[1], 1]) })
-        else {
+        let Some([xy, z]) = (unsafe { natives.call::<2>(COORDS, &[cells[0], cells[1], 1]) }) else {
             continue;
         };
         let position = Vec3::new(

@@ -9,6 +9,7 @@ use crate::heat;
 use crate::karma;
 use crate::native_actions::{self, TrackerCheck};
 use crate::{relationship, stock_stats, travel, waypoints};
+use std::path::Path;
 
 const WANTED_VERIFY: f64 = 0.25;
 const WANTED_TIMEOUT: f64 = 1.5;
@@ -24,6 +25,7 @@ const IS_PED_GETTING_UP: u64 = 0x0D0F_F113_D58B_1E2A;
 const IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
 const IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
 const IS_PED_WALKING: u64 = 0xD464_F8E5_21B3_E7B4;
+const BUFF_DURATION: f64 = 60.0;
 
 #[derive(Clone, Copy)]
 enum WantedGoal {
@@ -57,20 +59,27 @@ pub enum Action {
     FixWorldPrompts,
     ClearFatigue,
     FreshFace,
+    QuickHeal,
+    AllBuffs,
     DisableHunger,
     InfiniteCores,
+    InfiniteCore(stock_stats::Core),
     RefillAllCores,
     ClearWanted,
     SetWanted(u8),
     PlaceWaypoint(Vec3),
     ClearWaypoint,
+    TeleportForward,
+    ExactTravel(Vec3),
+    ReturnBeforeTeleport,
+    CopyCoordinates,
     WipeHeat,
     GodMode(Option<bool>),
     NeverWanted(Option<bool>),
     RepairAndClean,
     StealNearestCar,
     SetLicensePlate([u8; 8]),
-    SaveCurrentVehicle([u8; 32]),
+    RefuelVehicle,
     EngineOn,
     EngineOff,
     RemoveTracker,
@@ -79,6 +88,25 @@ pub enum Action {
     FlipUpright,
     Invisibility,
     FreezeClock,
+    SetDensity(crate::world_ops::Density, f32),
+    ResetDensity,
+    PauseTrainer,
+    ToggleBulletTime,
+    RestartCheckpoint,
+    ApplyPhysique(usize),
+    ApplyOfficialPhysique(usize),
+    ResetPhysique,
+    ResetHistory(karma::Target),
+    EquipWeapon(u32),
+    GrantWeapon(u32),
+    RefillAllAmmo,
+    CleanActiveWeapon,
+    CycleWeaponAmmo,
+    GranularBalance,
+    SetAttachment(u32, bool),
+    SaveLoadout([u8; 64]),
+    ApplyLoadout(usize),
+    DeleteLoadout(usize),
     RefillAmmo,
     InfiniteAmmo,
     NoReload,
@@ -135,7 +163,10 @@ pub struct Trainer {
     auto_clean: bool,
     no_slowmo: bool,
     disable_hunger: bool,
+    buffs: Option<(f64, [u64; 2])>,
+    bullet_time: bool,
     infinite_cores: bool,
+    individual_cores: [bool; 2],
     effect_clock: f64,
     move_player: Option<[u64; 2]>,
     run_integral: f32,
@@ -151,9 +182,13 @@ pub struct Trainer {
     karma_clock: f64,
     tracker_checks: Vec<TrackerCheck>,
     travel: Option<(ActionSource, travel::Travel)>,
+    travel_return: travel::ReturnLatch,
     wanted_check: Option<WantedCheck>,
     cash_pending: Option<cash::Pending>,
     notice: Option<String>,
+    paused: bool,
+    physique: crate::body::Physique,
+    world: crate::world_ops::WorldOps,
 }
 
 impl Trainer {
@@ -174,13 +209,18 @@ impl Trainer {
             || self.auto_clean
             || self.no_slowmo
             || self.disable_hunger
+            || self.buffs.is_some()
+            || self.bullet_time
             || self.infinite_cores
+            || self.individual_cores.contains(&true)
             || self.relationship_lock.is_some()
             || !self.karma_lock.is_empty()
             || !self.tracker_checks.is_empty()
             || self.travel.is_some()
             || self.wanted_check.is_some()
             || self.cash_pending.is_some()
+            || self.paused
+            || self.world.active()
     }
 
     pub(crate) fn poll_cash(&mut self, host: Host, ready: bool) -> Option<String> {
@@ -216,6 +256,10 @@ impl Trainer {
         }
     }
 
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
     fn protect(&mut self, next: Option<Entity>) {
         if self.protected != next
             && let Some(previous) = self.protected
@@ -248,7 +292,7 @@ impl Trainer {
 
     pub(crate) fn boost_swim(&self, host: Host, natives: Natives, player: Player) {
         let input = host.input();
-        if !self.fast_swim || !input.window_focused() {
+        if self.paused || !self.fast_swim || !input.window_focused() {
             return;
         }
         let keyboard = input.is_key_down(b'W')
@@ -449,15 +493,43 @@ impl Trainer {
         }
     }
 
+    fn refresh_buffs(&mut self, natives: Natives, player: Player) -> bool {
+        let Some((remaining, cells)) = self.buffs else {
+            return true;
+        };
+        if cells == player.cells() {
+            return true;
+        }
+        if native_actions::entity_exists_cells(natives, cells) == Some(true) {
+            let _ = native_actions::set_all_buff_cells(natives, cells, false);
+        }
+        if native_actions::set_all_buffs(natives, player, true) {
+            self.buffs = Some((remaining, player.cells()));
+            true
+        } else {
+            self.buffs = None;
+            false
+        }
+    }
+
     fn refresh_effects(&mut self, host: Host, natives: Natives, player: Player) {
         self.refresh_ragdoll(natives, player);
         self.refresh_unflinchable(natives, player);
         self.refresh_drunk(natives, player);
+        let _ = self.refresh_buffs(natives, player);
         if self.disable_hunger {
             let _ = stock_stats::disable_hunger_tiredness(host, natives, player);
         }
         if self.infinite_cores {
             let _ = stock_stats::replenish_all_cores(host, natives, player);
+        } else {
+            for core in [stock_stats::Core::Armor, stock_stats::Core::Survival] {
+                if self.individual_cores[core as usize]
+                    && (!matches!(core, stock_stats::Core::Survival) || !self.disable_hunger)
+                {
+                    let _ = stock_stats::replenish_core(host, player, core);
+                }
+            }
         }
         if self.auto_clean {
             native_actions::clean_player(natives, player);
@@ -474,6 +546,16 @@ impl Trainer {
     }
 
     pub fn shutdown(&mut self, host: Host) {
+        self.release_player_effects(host);
+        self.karma_lock.clear();
+        let _ = self.world.shutdown(host);
+    }
+
+    pub fn tick_world(&mut self, host: Host, player: Option<Player>) -> Result<(), &'static str> {
+        self.world.tick(host, player, self.paused)
+    }
+
+    fn release_player_effects(&mut self, host: Host) {
         let natives = host.natives();
         if !natives.on_script_thread() {
             return;
@@ -496,16 +578,36 @@ impl Trainer {
         if let Some(old) = self.drunk_player.take().filter(|&old| exists(old)) {
             let _ = native_actions::set_drunk_cells(natives, old, false);
         }
-        self.karma_lock.clear();
+        if let Some((_, old)) = self.buffs.take().filter(|(_, old)| exists(*old)) {
+            let _ = native_actions::set_all_buff_cells(natives, old, false);
+        }
+        if self.bullet_time {
+            let _ = native_actions::set_time_scale(natives, 1.0);
+            self.bullet_time = false;
+        }
     }
 
     pub fn maintain(&mut self, host: Host, natives: Natives, player: Option<Player>, dt: f64) {
+        if self.paused {
+            return;
+        }
         self.protect(player.filter(|_| self.god_mode).map(|player| **player));
         if self.never_wanted
             && let Some(player) = player
             && player.wanted_level().is_some_and(|stars| stars > 0)
         {
             player.clear_wanted_level();
+        }
+        if let Some((remaining, cells)) = self.buffs {
+            let next = remaining - dt.max(0.0);
+            if next <= 0.0 {
+                self.buffs = None;
+                if native_actions::entity_exists_cells(natives, cells) == Some(true) {
+                    let _ = native_actions::set_all_buff_cells(natives, cells, false);
+                }
+            } else {
+                self.buffs = Some((next, cells));
+            }
         }
         if let Some(player) = player {
             self.effect_clock += dt.max(0.0);
@@ -556,8 +658,16 @@ impl Trainer {
         self.disable_hunger
     }
 
+    pub fn bullet_time(&self) -> bool {
+        self.bullet_time
+    }
+
     pub fn infinite_cores(&self) -> bool {
         self.infinite_cores
+    }
+
+    pub fn individual_cores(&self) -> [bool; 2] {
+        self.individual_cores
     }
 
     pub fn movement_toggles(&self) -> [Option<bool>; 7] {
@@ -634,7 +744,10 @@ impl Trainer {
         dt: f64,
     ) -> Option<(ActionSource, Result<&'static str, &'static str>)> {
         let (source, travel) = self.travel.as_mut()?;
-        let result = (*source, travel.poll(natives, game, player, dt)?);
+        let result = (
+            *source,
+            travel.poll(natives, game, player, dt, &mut self.travel_return)?,
+        );
         self.travel = None;
         Some(result)
     }
@@ -752,6 +865,7 @@ impl Trainer {
         let natives = host.natives();
         let note = match action {
             Heal => return native_actions::heal_and_refill(natives, player),
+            QuickHeal => return native_actions::heal_and_refill(natives, player),
             ClearFatigue | FreshFace => {
                 let fresh_face = matches!(action, FreshFace);
                 stock_stats::clear_fatigue(host, natives, player, fresh_face)?;
@@ -761,6 +875,14 @@ impl Trainer {
                 } else {
                     "Fatigue cleared"
                 }
+            }
+            AllBuffs => {
+                if !native_actions::set_all_buffs(natives, player, true) {
+                    return Err("The game refused to apply the buffs");
+                }
+                self.buffs = Some((BUFF_DURATION, player.cells()));
+                self.notice = Some(format!("All buffs active for {:.0}s", BUFF_DURATION));
+                "All buffs active"
             }
             DisableHunger => {
                 if self.disable_hunger {
@@ -782,6 +904,57 @@ impl Trainer {
                     "Infinite Cores on"
                 }
             }
+            InfiniteCore(core) => {
+                let enabled = &mut self.individual_cores[core as usize];
+                if !*enabled {
+                    stock_stats::replenish_core(host, player, core)?;
+                }
+                *enabled = !*enabled;
+                match (core, *enabled) {
+                    (stock_stats::Core::Armor, true) => "Infinite Armor on",
+                    (stock_stats::Core::Armor, false) => "Infinite Armor off",
+                    (stock_stats::Core::Survival, true) => "Infinite Survival Core on",
+                    (stock_stats::Core::Survival, false) => "Infinite Survival Core off",
+                }
+            }
+            ApplyPhysique(index) => {
+                self.physique.apply_preset(host, player, index)?;
+                "Physique preset applied"
+            }
+            ApplyOfficialPhysique(index) => {
+                self.physique.apply_official_preset(host, player, index)?;
+                "Physique preset applied"
+            }
+            ResetPhysique => {
+                self.physique.reset(host, player)?;
+                "Body reset"
+            }
+            ResetHistory(target) => {
+                let count = karma::reset_history(host, target)?;
+                self.notice = Some(format!("Reset {count} criminal-record history counters"));
+                "Criminal-record history reset"
+            }
+            SetDensity(kind, value) => {
+                self.world.set_density(host, kind, value)?;
+                "Population density applied"
+            }
+            ResetDensity => {
+                self.world.reset_density(host)?;
+                "Population density reset"
+            }
+            PauseTrainer => {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.release_player_effects(host);
+                    "Recurring trainer effects paused"
+                } else {
+                    "Recurring trainer effects resumed"
+                }
+            }
+            RestartCheckpoint => {
+                crate::world_ops::restart_checkpoint(host)?;
+                "Checkpoint restart requested"
+            }
             RefillAllCores => {
                 stock_stats::replenish_all_cores(host, natives, player)?;
                 "All cores refilled"
@@ -790,18 +963,10 @@ impl Trainer {
                 crate::vehicle_ops::steal_nearest_car(host, natives, player)?;
                 "Stole nearest vehicle"
             }
-            SetLicensePlate(plate) => {
-                crate::vehicle_ops::set_plate_text(host, player, plate)?
-            }
-            SaveCurrentVehicle(name) => {
-                let name = std::str::from_utf8(&name)
-                    .unwrap_or("")
-                    .trim_end_matches('\0')
-                    .trim();
-                let saved =
-                    crate::vehicle_ops::save_current_vehicle(host, natives, player, name)?;
-                self.notice = Some(saved);
-                "Vehicle preset saved"
+            SetLicensePlate(plate) => crate::vehicle_ops::set_plate_text(host, player, plate)?,
+            RefuelVehicle => {
+                crate::vehicle_ops::refuel(host, player)?;
+                "Vehicle refueled"
             }
             RefillStamina => {
                 if !native_actions::refill_stamina(natives, player) {
@@ -960,10 +1125,16 @@ impl Trainer {
                 "Using nearest scenario"
             }
             FixWorldPrompts => {
-                if !native_actions::fix_world_prompts(natives, player) {
-                    return Err("The game refused to reset interaction prompts");
+                let reset_density = self.world.density(crate::world_ops::Density::Peds) < 0.05;
+                if reset_density && self.paused {
+                    return Err("Resume trainer effects before resetting population density");
                 }
-                "Interaction prompts reset; reopen the menu if a prompt stays stuck"
+                crate::prompts::fix(host, player)?;
+                if reset_density {
+                    self.world
+                        .set_density(host, crate::world_ops::Density::Peds, 1.0)?;
+                }
+                "Interaction prompts reset"
             }
             ForceRagdoll => {
                 if !player.is_on_foot() || player.is_swimming() {
@@ -1210,6 +1381,66 @@ impl Trainer {
                     "Criminal profile locked"
                 }
             }
+            EquipWeapon(hash) => {
+                crate::weapon_ops::equip(host, player, hash)?;
+                "Weapon equipped"
+            }
+            GrantWeapon(hash) => {
+                crate::weapon_ops::grant(host, player, hash)?;
+                "Weapon granted"
+            }
+            RefillAllAmmo => {
+                let count = crate::weapon_ops::refill_all(host, player)?;
+                self.notice = Some(format!("Refilled ammunition for {count} weapons"));
+                "Ammunition refilled"
+            }
+            CleanActiveWeapon => {
+                crate::weapon_ops::clean_active(host, player)?;
+                "Drawn weapon cleaned"
+            }
+            CycleWeaponAmmo => {
+                crate::weapon_ops::cycle_ammo(host, player)?;
+                "Ammo variant change queued"
+            }
+            GranularBalance => {
+                let count = crate::weapon_ops::balanced(host, player)?;
+                self.notice = Some(format!("Applied balanced loadout with {count} weapons"));
+                "Balanced loadout submitted"
+            }
+            SetAttachment(hash, remove) => {
+                crate::weapon_ops::set_attachment(host, player, hash, remove)?;
+                if remove {
+                    "Attachment removed"
+                } else {
+                    "Attachment equipped"
+                }
+            }
+            SaveLoadout(name) => {
+                let name = std::str::from_utf8(&name)
+                    .unwrap_or("")
+                    .trim_end_matches('\0')
+                    .trim();
+                let dir = Path::new(host.data_dir()).join("Weapons");
+                let count = crate::weapon_ops::save_loadout(host, player, &dir, name)?;
+                self.notice = Some(format!("Saved loadout '{name}' with {count} weapons"));
+                "Loadout saved"
+            }
+            ApplyLoadout(index) => {
+                let dir = Path::new(host.data_dir()).join("Weapons");
+                let names = crate::weapon_ops::list_loadouts(&dir)?;
+                let name = names.get(index).ok_or("Loadout no longer exists")?;
+                crate::weapon_ops::apply_loadout(host, player, &dir, name)?;
+                self.notice = Some(format!("Applying loadout '{name}'"));
+                "Loadout queued"
+            }
+            DeleteLoadout(index) => {
+                let dir = Path::new(host.data_dir()).join("Weapons");
+                let names = crate::weapon_ops::list_loadouts(&dir)?;
+                let name = names.get(index).ok_or("Loadout no longer exists")?;
+                crate::weapon_ops::delete_loadout(&dir, name)?;
+                self.notice = Some(format!("Deleted loadout '{name}'"));
+                "Loadout deleted"
+            }
             RefillAmmo => return native_actions::refill(natives, player),
             InfiniteAmmo | NoReload => {
                 return native_actions::toggle_ammo(natives, player, matches!(action, NoReload));
@@ -1226,6 +1457,20 @@ impl Trainer {
                     return Err("Time scale native unavailable");
                 }
                 "Time scale set"
+            }
+            ToggleBulletTime => {
+                let current = native_actions::script_time_scale(natives).unwrap_or(1.0);
+                let next = (current - 1.0).abs() < 0.05;
+                let speed = if next { 0.35 } else { 1.0 };
+                if !native_actions::set_time_scale(natives, speed) {
+                    return Err("Time scale native unavailable");
+                }
+                self.bullet_time = next;
+                if next {
+                    "Bullet time on"
+                } else {
+                    "Bullet time off"
+                }
             }
             Weather(weather) => {
                 game.set_weather(weather);
@@ -1260,26 +1505,98 @@ impl Trainer {
                 self.location = Some((pos, heading));
                 "Location saved for this session"
             }
-            Waypoint | ReturnToLocation | Travel(_) => {
-                let (at, heading, exact) = match action {
+            ReturnBeforeTeleport => {
+                if self.travel.is_some() {
+                    return Err("Wait for the current teleport to finish");
+                }
+                self.travel_return.return_to_origin(natives, player)?;
+                "Returned to before the teleport"
+            }
+            CopyCoordinates => {
+                let position = if let Some(vehicle) = player.vehicle() {
+                    vehicle.position()
+                } else {
+                    player.position()
+                }
+                .ok_or("Position unavailable")?;
+                crate::copy_coordinates(&travel::format_coordinates(position))?;
+                "Coordinates copied"
+            }
+            TeleportForward => {
+                const STEP: f32 = 5.0;
+                const LIFT: f32 = 0.35;
+                if self.travel.is_some() {
+                    return Err("Wait for the current teleport to finish");
+                }
+                let vehicle = player.vehicle().filter(|vehicle| vehicle.exists());
+                let entity = vehicle.as_deref().unwrap_or(&player);
+                let at = entity.position().ok_or("Position unavailable")?;
+                let (fx, fy) = entity
+                    .forward()
+                    .map(|dir| (dir.x, dir.y))
+                    .filter(|(x, y)| x.hypot(*y) > 0.05)
+                    .map(|(x, y)| {
+                        let len = x.hypot(y);
+                        (x / len, y / len)
+                    })
+                    .or_else(|| {
+                        entity.heading().map(|heading| {
+                            let (sin, cos) = heading.sin_cos();
+                            (-sin, cos)
+                        })
+                    })
+                    .ok_or("Facing direction unavailable")?;
+                let target = Vec3::new(at.x + fx * STEP, at.y + fy * STEP, at.z + LIFT);
+                travel::Travel::begin(
+                    natives,
+                    game,
+                    player,
+                    target,
+                    None,
+                    travel::Mode::Exact,
+                    &mut self.travel_return,
+                )?;
+                "Teleported 5 m forward"
+            }
+            Waypoint | ReturnToLocation | Travel(_) | ExactTravel(_) => {
+                use travel::Mode;
+                let mode_for = |at: Vec3| {
+                    if at.z > 1.5 {
+                        Mode::PreferLocalFloor
+                    } else {
+                        Mode::Ground
+                    }
+                };
+                let (at, heading, mode) = match action {
                     // A map waypoint's Z is not the ground height. Resolve ground from the
                     // destination's streamed collision even when the waypoint Z is nonzero.
-                    Waypoint => (game.waypoint().ok_or("Set a waypoint first")?, None, false),
+                    Waypoint => (
+                        game.waypoint().ok_or("Set a waypoint first")?,
+                        None,
+                        Mode::Ground,
+                    ),
                     // Landmarks and map pins use z=0 and resolve ground; saved locations and
                     // skydive landmarks carry an explicit height and keep it.
-                    Travel(at) => (at, None, at.z > 1.5),
+                    Travel(at) => (at, None, mode_for(at)),
+                    ExactTravel(at) => (at, None, Mode::Exact),
                     _ => {
                         let (at, heading) = self.location.ok_or("Save a location first")?;
-                        let exact = at.z > 1.5;
-                        (at, Some(heading), exact)
+                        (at, Some(heading), mode_for(at))
                     }
                 };
                 if self.travel.is_some() {
                     return Err("Wait for the current teleport to finish");
                 }
-                self.travel =
-                    travel::Travel::begin(natives, game, player, at, heading, exact)?
-                        .map(|travel| (source, travel));
+                self.travel = travel::Travel::begin(
+                    natives,
+                    game,
+                    player,
+                    at,
+                    heading,
+                    mode,
+                    &mut self.travel_return,
+                )?
+                .map(|travel| (source, travel));
                 if self.travel.is_some() {
                     "Loading distant destination..."
                 } else {

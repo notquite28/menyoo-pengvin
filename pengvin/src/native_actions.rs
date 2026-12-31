@@ -17,12 +17,7 @@ pub const NO_HIT_REACTIONS_FLAGS: &[(u32, bool)] = &[
 ];
 
 pub fn heal_and_refill(natives: Natives, player: Player) -> Result<&'static str, &'static str> {
-    player.set_health(
-        player
-            .max_health()
-            .filter(|&hp| hp > 0)
-            .ok_or("Max health unavailable")?,
-    );
+    player.set_health(player.max_health().filter(|&hp| hp > 0).unwrap_or(200));
     let [a, b] = player.cells();
     let stamina = refill_stamina(natives, player);
     let mut armor = true;
@@ -50,6 +45,56 @@ pub fn heal_and_refill(natives: Natives, player: Player) -> Result<&'static str,
         (false, true) => "Health and stamina refilled; armor not fully refilled",
         (false, false) => "Health restored; armor and stamina unavailable",
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(crate) enum Buff {
+    Health,
+    Stamina,
+    Focus,
+}
+
+impl Buff {
+    pub(crate) const ALL: [Self; 3] = [Self::Health, Self::Stamina, Self::Focus];
+
+    fn native(self) -> u64 {
+        match self {
+            Self::Health => 0xB47A_FE1F_79A7_F3AB,
+            Self::Stamina => 0x5C73_00FD_B87C_96D6,
+            Self::Focus => 0x2156_8C71_16B0_B85B,
+        }
+    }
+}
+
+pub(crate) fn set_buff_cells(natives: Natives, [a, b]: [u64; 2], buff: Buff, active: bool) -> bool {
+    // SAFETY: the three 1.0.2.1 PLAYER boost natives take the live ped cells, an active
+    // BOOL and a silent BOOL. Keep the game's notification silent; the trainer reports it.
+    unsafe { natives.call_void(buff.native(), &[a, b, active.into(), 1]) }
+}
+
+pub(crate) fn set_all_buffs(natives: Natives, player: Player, active: bool) -> bool {
+    set_all_buff_cells(natives, player.cells(), active)
+}
+
+pub(crate) fn set_all_buff_cells(natives: Natives, cells: [u64; 2], active: bool) -> bool {
+    let mut changed = [false; 3];
+    let mut ok = true;
+    for buff in Buff::ALL {
+        if set_buff_cells(natives, cells, buff, active) {
+            changed[buff as usize] = true;
+        } else {
+            ok = false;
+        }
+    }
+    if !ok {
+        for buff in Buff::ALL {
+            if changed[buff as usize] {
+                let _ = set_buff_cells(natives, cells, buff, !active);
+            }
+        }
+    }
+    ok
 }
 
 pub fn refill_stamina(natives: Natives, player: Player) -> bool {
@@ -272,7 +317,11 @@ pub(crate) fn camera_forward(natives: Natives) -> Option<Vec3> {
     }
     let (sin_pitch, cos_pitch) = pitch.sin_cos();
     let (sin_yaw, cos_yaw) = yaw.sin_cos();
-    Some(Vec3::new(-sin_yaw * cos_pitch, cos_yaw * cos_pitch, sin_pitch))
+    Some(Vec3::new(
+        -sin_yaw * cos_pitch,
+        cos_yaw * cos_pitch,
+        sin_pitch,
+    ))
 }
 
 pub fn query_bool(natives: Natives, player: Player, native: u64) -> Option<bool> {
@@ -536,7 +585,7 @@ const TRACKERS: [u64; 5] = [
     0x2147_F71C,
 ];
 
-pub(crate) fn tracker(natives: Natives, [a, b]: [u64; 2]) -> Result<Option<u64>, &'static str> {
+fn tracker(natives: Natives, [a, b]: [u64; 2]) -> Result<Option<u64>, &'static str> {
     // SAFETY: script-thread caller, two cells for the live vehicle followed by the slot hash.
     let [item] = unsafe { natives.call::<1>(READ_PART, &[a, b, TRACKER_SLOT]) }
         .ok_or("Tracker slot unavailable")?;

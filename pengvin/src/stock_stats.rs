@@ -11,7 +11,7 @@ const SET_ATTRIBUTE_RANK: u64 = 0xA2B8_2B1A_A25E_D1FD;
 const RESET_ATTRIBUTE_RANK: u64 = 0x89BD_C75B_E952_8797;
 const LOCAL_PED_RVA: usize = 0x0AB5_6E38;
 const ENTITY_ID_OFF: usize = 0x9C;
-const ENTITY_FROM_ID: usize = 0x050A_B0D0;
+const PED_REPLENISH_ARMOR: usize = 0x00C6_5570;
 const SCRIPT_HANDLE: usize = 0x002A_6520;
 const GET_PED_METABOLISM_COMP: usize = 0x04E7_26B0;
 const GET_PED_STAMINA_COMP: usize = 0x050D_BE50;
@@ -83,12 +83,16 @@ fn title_supported(host: Host, max_rva: usize) -> Result<usize, &'static str> {
 
 fn read_u32(memory: Memory, address: usize) -> Option<u32> {
     let mut bytes = [0; 4];
-    memory.read(address, &mut bytes).then_some(u32::from_le_bytes(bytes))
+    memory
+        .read(address, &mut bytes)
+        .then_some(u32::from_le_bytes(bytes))
 }
 
 fn read_u64(memory: Memory, address: usize) -> Option<u64> {
     let mut bytes = [0; 8];
-    memory.read(address, &mut bytes).then_some(u64::from_le_bytes(bytes))
+    memory
+        .read(address, &mut bytes)
+        .then_some(u64::from_le_bytes(bytes))
 }
 
 fn read_u8(memory: Memory, address: usize) -> Option<u8> {
@@ -98,7 +102,9 @@ fn read_u8(memory: Memory, address: usize) -> Option<u8> {
 
 fn read_f32(memory: Memory, address: usize) -> Option<f32> {
     let mut bytes = [0; 4];
-    memory.read(address, &mut bytes).then_some(f32::from_le_bytes(bytes))
+    memory
+        .read(address, &mut bytes)
+        .then_some(f32::from_le_bytes(bytes))
 }
 
 fn call(memory: Memory, address: usize, args: &[u64]) -> Option<u64> {
@@ -127,14 +133,10 @@ pub(crate) fn exact_player_ped(host: Host, player: Player) -> Result<usize, &'st
     let base = title_supported(host, LOCAL_PED_RVA)?;
     let memory = host.memory();
     let unavailable = "Could not resolve the current player ped";
-    let candidate = read_u64(memory, base + LOCAL_PED_RVA)
+    let ped = read_u64(memory, base + LOCAL_PED_RVA)
         .filter(|&ptr| ptr > 0x10000)
         .ok_or(unavailable)? as usize;
-    // The cash path resolves the raw entity ID at +0x9c, not either SDK handle cell.
-    let id = player_entity_id(memory, candidate).ok_or(unavailable)?;
-    let ped = call(memory, base + ENTITY_FROM_ID, &[u64::from(id)])
-        .filter(|&ptr| ptr > 0x10000)
-        .ok_or(unavailable)? as usize;
+    player_entity_id(memory, ped).ok_or(unavailable)?;
     let mut handle = ScriptHandle([0; 2]);
     call(
         memory,
@@ -221,16 +223,43 @@ pub(crate) fn disable_hunger_tiredness(
         if current == target as i32 {
             continue;
         }
-        let _ = call(memory, base + SET_PROTAG_ATTR_RANK, &[key, attribute, target])
-            .ok_or("The game refused the protagonist hunger update")?;
+        let _ = call(
+            memory,
+            base + SET_PROTAG_ATTR_RANK,
+            &[key, attribute, target],
+        )
+        .ok_or("The game refused the protagonist hunger update")?;
         if !unsafe { natives.call_void(SET_ATTRIBUTE_RANK, &[a, b, attribute, target]) }
             || unsafe { natives.call::<1>(GET_ATTRIBUTE_RANK, &[a, b, attribute]) }
-                .map(|[rank]| rank as i32) != Some(target as i32)
+                .map(|[rank]| rank as i32)
+                != Some(target as i32)
         {
             return Err("The game refused the hunger attribute update");
         }
     }
     refill_survival_core(memory, base, core)
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Core {
+    Armor,
+    Survival,
+}
+
+pub(crate) fn replenish_core(host: Host, player: Player, core: Core) -> Result<(), &'static str> {
+    let ped = exact_player_ped(host, player)?;
+    let memory = host.memory();
+    let base = host.title_base();
+    match core {
+        Core::Armor => call(memory, base + PED_REPLENISH_ARMOR, &[ped as u64])
+            .map(|_| ())
+            .ok_or("The game refused to refill armor"),
+        Core::Survival => {
+            let id = player_entity_id(memory, ped).ok_or("Player entity ID unavailable")?;
+            refill_survival_core(memory, base, survival_core(memory, base, id)?)
+        }
+    }
 }
 
 pub(crate) fn replenish_all_cores(
@@ -376,8 +405,8 @@ mod tests_hunger {
     use pengvin_kit::prelude::Kit;
     use pengvin_test::Title;
     use std::cell::{Cell, RefCell};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     use crate::gameplay::{Action, ActionSource, Trainer};
 
@@ -454,7 +483,7 @@ mod tests_hunger {
         ) -> bool {
             let args = unsafe { std::slice::from_raw_parts(args, len) };
             let value = match address.checked_sub(BASE) {
-                Some(ENTITY_FROM_ID) if args == [1] => PED as u64,
+                Some(PED_REPLENISH_ARMOR) if args == [PED as u64] => 0,
                 Some(SCRIPT_HANDLE) if len == 3 && args[0] == PED as u64 && args[2] == 2 => {
                     let mut cells = PLAYER;
                     if CASE.get() == Case::CachedPedMismatch {
@@ -495,7 +524,11 @@ mod tests_hunger {
 
         Title::builder()
             .host(move |host| {
-                host.title_timestamp = if case == Case::Unsupported { 0 } else { TITLE_TIMESTAMP };
+                host.title_timestamp = if case == Case::Unsupported {
+                    0
+                } else {
+                    TITLE_TIMESTAMP
+                };
                 host.title_base = BASE;
                 host.title_image_size = 0x0ABC_0000;
                 host.memory.read = read;
@@ -539,7 +572,13 @@ mod tests_hunger {
         title.run(|| {
             let host = title.host();
             let game = host.game();
-            trainer.run(host, game, game.player().unwrap(), action, ActionSource::Menu)
+            trainer.run(
+                host,
+                game,
+                game.player().unwrap(),
+                action,
+                ActionSource::Menu,
+            )
         })
     }
 
