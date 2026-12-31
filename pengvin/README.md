@@ -22,6 +22,10 @@ F7 or RB + D-Pad Down opens and closes the menu by default. Rebind **Toggle Meny
 
 **Toggle Invisibility** changes the player model's visibility; it does not clear pursuit. **Flip Vehicle Upright** attempts upright placement on nearby ground, and **Toggle Door Locks** leaves special game-controlled lock modes alone. Both vehicle actions require you to be in the car.
 
+**Player → Heal & Refill** tops up health, armor zones and stamina. **Health & Recovery** includes a separate stamina refill, Refill Focus, Infinite Focus, Infinite Stamina, Never Drown, and Unstick Player and Force Ragdoll (dry ground on foot). Never Drown covers swimming and sinking vehicles. Focus controls only work once the game has unlocked the ability. **Set Wanted Level** requests 0–6 stars without changing the game's cap; lowering the level clears stars before applying the selection, and the result is confirmed before the menu reports it. Turn off Never Wanted before choosing a nonzero level. Wipe Heat remains separate.
+
+**Teleport → Waypoint Manager** places map pins without moving you. Choose one of the 35 Menyoo landmarks or a saved location. For your own waypoint, drop a pin on the Pause Map, then use **Save Active Map Pin**. It appears in both **Saved Waypoints** and **Saved Locations**; pick it in Saved Waypoints to set the pin, or Saved Locations to teleport. Import named entries in `Favourites.ini`.
+
 ## Menyoo vehicle files
 
 Copy Menyoo DX12 `menyooStuff/Vehicles/*.json` files into `<mods>/.pengvin/data/menyoo-pengvin/Vehicles/`. The mod reads them at title startup and lists them above the stock catalog. Invalid imports are logged in `<mods>/.pengvin/logs/menyoo-pengvin.log`.

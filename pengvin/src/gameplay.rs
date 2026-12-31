@@ -4,12 +4,30 @@ use pengvin_kit::prelude::*;
 use crate::heat;
 use crate::native_actions::{self, TrackerCheck};
 use crate::pursuit::{Progress, PursuitWipe};
-use crate::travel;
+use crate::{travel, waypoints};
+
+const WANTED_VERIFY: f64 = 0.25;
+const WANTED_TIMEOUT: f64 = 1.5;
+
+struct WantedCheck {
+    target: u8,
+    elapsed: f64,
+}
 
 #[derive(Clone, Copy)]
 pub enum Action {
     Heal,
+    RefillStamina,
+    InfiniteStamina,
+    RefillFocus,
+    InfiniteFocus,
+    NeverDrown,
+    Unstick,
+    ForceRagdoll,
     ClearWanted,
+    SetWanted(u8),
+    PlaceWaypoint(Vec3),
+    ClearWaypoint,
     WipeHeat,
     GodMode(Option<bool>),
     NeverWanted(Option<bool>),
@@ -47,11 +65,14 @@ pub struct Trainer {
     god_mode: bool,
     protected: Option<Entity>,
     never_wanted: bool,
+    infinite_focus: bool,
+    focus_wait: f64,
     weather_held: bool,
     location: Option<(Vec3, f32)>,
     tracker_checks: Vec<TrackerCheck>,
     travel: Option<(ActionSource, travel::Travel)>,
     pursuit_wipe: Option<PursuitWipe>,
+    wanted_check: Option<WantedCheck>,
 }
 
 impl Trainer {
@@ -59,9 +80,11 @@ impl Trainer {
         self.god_mode
             || self.protected.is_some()
             || self.never_wanted
+            || self.infinite_focus
             || !self.tracker_checks.is_empty()
             || self.travel.is_some()
             || self.pursuit_wipe.is_some()
+            || self.wanted_check.is_some()
     }
 
     fn protect(&mut self, next: Option<Entity>) {
@@ -77,7 +100,7 @@ impl Trainer {
         self.protected = next;
     }
 
-    pub fn maintain(&mut self, player: Option<Player>) {
+    pub fn maintain(&mut self, natives: Natives, player: Option<Player>, dt: f64) {
         self.protect(player.filter(|_| self.god_mode).map(|player| **player));
         if self.never_wanted
             && let Some(player) = player
@@ -85,6 +108,21 @@ impl Trainer {
         {
             player.clear_wanted_level();
         }
+        if self.infinite_focus {
+            self.focus_wait -= dt.max(0.0);
+            if self.focus_wait <= 0.0
+                && let Some(player) = player
+            {
+                if native_actions::focus_unlocked(natives, player) {
+                    let _ = native_actions::charge_focus(natives, player);
+                }
+                self.focus_wait = 0.25;
+            }
+        }
+    }
+
+    pub fn infinite_focus(&self) -> bool {
+        self.infinite_focus
     }
 
     pub fn confirm_tracker(&mut self, natives: Natives, dt: f64) -> Option<&'static str> {
@@ -140,6 +178,81 @@ impl Trainer {
         }
     }
 
+    pub fn poll_wanted(&mut self, player: Option<Player>, dt: f64) -> Option<String> {
+        let (target, elapsed) = {
+            let check = self.wanted_check.as_mut()?;
+            check.elapsed += dt.max(0.0);
+            (check.target, check.elapsed)
+        };
+        let Some(player) = player else {
+            return None;
+        };
+        if elapsed < WANTED_VERIFY {
+            return None;
+        }
+        let level = player.wanted_level();
+        if level == Some(i32::from(target)) {
+            self.wanted_check = None;
+            return Some(if target == 0 {
+                "Wanted stars cleared; Wipe Heat clears pursuit and heat together".into()
+            } else {
+                let star = if target == 1 { "star" } else { "stars" };
+                format!("Wanted level set to {target} {star}")
+            });
+        }
+        if elapsed < WANTED_TIMEOUT {
+            return None;
+        }
+        self.wanted_check = None;
+        Some(match level {
+            Some(actual) => format!("Wanted level stayed at {actual}; requested {target}"),
+            None => format!("Could not confirm wanted level {target}"),
+        })
+    }
+
+    fn set_wanted_level(
+        &mut self,
+        natives: Natives,
+        player: Player,
+        level: u8,
+    ) -> Result<&'static str, &'static str> {
+        if self.never_wanted && level != 0 {
+            return Err("Turn off Never Wanted first");
+        }
+        if self.pursuit_wipe.is_some() {
+            return Err("Wait for Wipe Heat to finish");
+        }
+        if self.wanted_check.is_some() {
+            return Err("Wait for the wanted level check to finish");
+        }
+        if level > 6 {
+            return Err("Wanted level must be between 0 and 6");
+        }
+        let current = player.wanted_level().ok_or("Wanted level unavailable")?;
+        if current == i32::from(level) {
+            return Ok(if level == 0 {
+                "Wanted stars are already clear"
+            } else {
+                "Requested wanted level is already active"
+            });
+        }
+        if level == 0 || current > i32::from(level) {
+            player.clear_wanted_level();
+        }
+        if level > 0 && !native_actions::set_wanted(natives, player, level) {
+            return Err("The game refused to set the wanted level");
+        }
+        self.wanted_check = Some(WantedCheck {
+            target: level,
+            elapsed: 0.0,
+        });
+        Ok(if level == 0 {
+            "Clearing wanted level..."
+        } else {
+            "Setting wanted level..."
+        })
+    }
+
     pub fn poll_wipe(
         &mut self,
         host: Host,
@@ -189,18 +302,96 @@ impl Trainer {
         use Action::*;
         let natives = host.natives();
         let note = match action {
-            Heal => {
-                player.set_health(player.max_health().ok_or("Max health unavailable")?);
-                "Health restored"
+            Heal => return native_actions::heal_and_refill(natives, player),
+            RefillStamina => {
+                if !native_actions::refill_stamina(natives, player) {
+                    return Err("Stamina refill unavailable");
+                }
+                "Stamina refilled"
             }
-            ClearWanted => {
-                player.clear_wanted_level();
-                "Wanted stars cleared; Wipe Heat clears pursuit and heat together"
+            InfiniteStamina => {
+                let flag = native_actions::INFINITE_STAMINA;
+                let on = !native_actions::ped_flag(natives, player, flag)
+                    .ok_or("Stamina flag unavailable")?;
+                if !native_actions::set_ped_flag(natives, player, flag, on) {
+                    return Err("The game refused to change infinite stamina");
+                }
+                if on {
+                    "Infinite stamina on"
+                } else {
+                    "Infinite stamina off"
+                }
             }
+            RefillFocus => return native_actions::refill_focus(natives, player),
+            InfiniteFocus => {
+                if !self.infinite_focus && !native_actions::focus_unlocked(natives, player) {
+                    return Err("Focus is unavailable or not unlocked");
+                }
+                self.infinite_focus = !self.infinite_focus;
+                self.focus_wait = 0.0;
+                if self.infinite_focus {
+                    "Infinite Focus on"
+                } else {
+                    "Infinite Focus off"
+                }
+            }
+            NeverDrown => {
+                let water = native_actions::DROWNS_IN_WATER;
+                let sinking = native_actions::DROWNS_IN_SINKING_VEHICLE;
+                let currently_drowns = native_actions::ped_flag(natives, player, water)
+                    .ok_or("Water drowning flag unavailable")?
+                    || native_actions::ped_flag(natives, player, sinking)
+                        .ok_or("Vehicle drowning flag unavailable")?;
+                if !native_actions::set_ped_flag(natives, player, water, !currently_drowns)
+                    || !native_actions::set_ped_flag(natives, player, sinking, !currently_drowns)
+                {
+                    return Err("The game refused to change drowning");
+                }
+                if currently_drowns {
+                    "Never Drown on"
+                } else {
+                    "Never Drown off"
+                }
+            }
+            ForceRagdoll => {
+                if !player.is_on_foot() || player.is_swimming() {
+                    return Err("Stand on foot on dry ground");
+                }
+                if !native_actions::force_ragdoll(natives, player) {
+                    return Err("The game refused the ragdoll request");
+                }
+                "Ragdoll requested"
+            }
+            Unstick => {
+                if !player.is_on_foot() || player.is_swimming() {
+                    return Err("Stand on foot on dry ground");
+                }
+                if !native_actions::unstick(natives, player) {
+                    return Err("Could not reset the player's tasks");
+                }
+                "Player tasks reset"
+            }
+            SetWanted(level) => return self.set_wanted_level(natives, player, level),
+            PlaceWaypoint(pos) => {
+                if !waypoints::set(natives, pos) {
+                    return Err("Could not place a waypoint");
+                }
+                "Map waypoint placed"
+            }
+            ClearWaypoint => {
+                if !waypoints::clear(natives) {
+                    return Err("Could not clear the waypoint");
+                }
+                "Map waypoint cleared"
+            }
+            ClearWanted => return self.set_wanted_level(natives, player, 0),
             WipeHeat => {
                 heat::require_supported_title(host)?;
                 if self.pursuit_wipe.is_some() {
                     return Err("A heat wipe is already running");
+                }
+                if self.wanted_check.is_some() {
+                    return Err("Wait for the wanted level check to finish");
                 }
                 let wanted = player.wanted_level().ok_or("Wanted level unavailable")?;
                 if wanted == 0 {

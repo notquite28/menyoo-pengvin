@@ -1,6 +1,148 @@
 use pengvin_kit::pengvin_mod::hooks::Natives;
 use pengvin_kit::prelude::{Player, Vehicle};
 
+pub fn heal_and_refill(natives: Natives, player: Player) -> Result<&'static str, &'static str> {
+    player.set_health(
+        player
+            .max_health()
+            .filter(|&hp| hp > 0)
+            .ok_or("Max health unavailable")?,
+    );
+    let [a, b] = player.cells();
+    let stamina = refill_stamina(natives, player);
+    let mut armor = true;
+    for zone in 0..6 {
+        // SAFETY: live ped reference and documented body-part index, returning f32.
+        let Some([maximum]) = (unsafe { natives.call::<1>(0x9B2B_5774_6024_69A3, &[a, b, zone]) })
+        else {
+            armor = false;
+            continue;
+        };
+        let max = f32::from_bits(maximum as u32);
+        if max > 0.0 && max.is_finite() {
+            // SAFETY: live ped reference, the zone's returned health value, then the zone index.
+            armor &= unsafe {
+                natives.call_void(
+                    0xC335_7AF4_A6E5_DEC9,
+                    &[a, b, maximum & u64::from(u32::MAX), zone.into()],
+                )
+            };
+        }
+    }
+    Ok(match (armor, stamina) {
+        (true, true) => "Health, armor and stamina refilled",
+        (true, false) => "Health and armor refilled; stamina unavailable",
+        (false, true) => "Health and stamina refilled; armor not fully refilled",
+        (false, false) => "Health restored; armor and stamina unavailable",
+    })
+}
+
+pub fn refill_stamina(natives: Natives, player: Player) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: live ped and float amount; Kerosene verified a charge of 100 in 1.0.2.1.
+    unsafe {
+        natives.call_void(
+            0x7640_5DE0_98A9_7F2F,
+            &[a, b, u64::from(100.0_f32.to_bits())],
+        )
+    }
+}
+
+pub fn ped_flag(natives: Natives, player: Player, flag: u32) -> Option<bool> {
+    let [a, b] = player.cells();
+    // SAFETY: GET_PED_CONFIG_FLAG takes the live ped cells and a documented flag index.
+    unsafe { natives.call::<1>(0x376D_4AEC_811A_CEE7, &[a, b, flag.into()]) }
+        .map(|[on]| on as u8 != 0)
+}
+
+pub fn set_ped_flag(natives: Natives, player: Player, flag: u32, on: bool) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: SET_PED_CONFIG_FLAG takes the live ped cells, a documented flag index and BOOL.
+    unsafe { natives.call_void(0x40BE_3B9C_E6EC_01B3, &[a, b, flag.into(), on.into()]) }
+}
+
+pub fn unstick(natives: Natives, player: Player) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: CLEAR_PED_TASKS_IMMEDIATELY takes ped cells plus clear-secondary and reset-motion BOOLs.
+    unsafe { natives.call_void(0x834C_DF67_555C_B075, &[a, b, 1, 1]) }
+}
+
+pub fn focus_unlocked(natives: Natives, player: Player) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: live story ped cells and special-ability slot zero (Focus).
+    unsafe { natives.call::<1>(0xA062_B76B_2193_7A68, &[a, b, 0]) }
+        .is_some_and(|[unlocked]| unlocked as u8 != 0)
+}
+
+pub fn charge_focus(natives: Natives, player: Player) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: verified Focus charge layout: ped, slot, float delta, and two BOOLs.
+    unsafe {
+        natives.call_void(
+            0x8C63_A232_9E25_363C,
+            &[a, b, 0, u64::from(100.0_f32.to_bits()), 1, 0],
+        )
+    }
+}
+
+pub fn refill_focus(natives: Natives, player: Player) -> Result<&'static str, &'static str> {
+    if !focus_unlocked(natives, player) {
+        return Err("Focus is unavailable or not unlocked");
+    }
+    let [a, b] = player.cells();
+    let meter = || {
+        // SAFETY: verified live ped and slot, returning the meter as f32.
+        unsafe { natives.call::<1>(0xCB46_5154_10D6_6217, &[a, b, 0]) }
+            .map(|[value]| f32::from_bits(value as u32))
+            .filter(|value| value.is_finite())
+            .ok_or("Could not read Focus")
+    };
+    let mut before = meter()?;
+    for _ in 0..12 {
+        if !charge_focus(natives, player) {
+            return Err("The game refused to charge Focus");
+        }
+        let after = meter()?;
+        if after < before {
+            return Err("Focus drained during the refill");
+        }
+        if after == before {
+            return Ok("Focus charge complete");
+        }
+        before = after;
+    }
+    Ok("Focus charged")
+}
+
+pub const INFINITE_STAMINA: u32 = 540;
+pub const DROWNS_IN_WATER: u32 = 211;
+pub const DROWNS_IN_SINKING_VEHICLE: u32 = 213;
+
+pub fn force_ragdoll(natives: Natives, player: Player) -> bool {
+    #[repr(align(8))]
+    struct RagdollParams([u8; 0x80]);
+    let mut params = RagdollParams([0; 0x80]);
+    // SDK RagdollParams: type hash, minimum and maximum duration, then zero script mode,
+    // optional source reference, and unused fields. Match Menyoo's relaxed 4–6 s collapse.
+    for (slot, value) in params
+        .0
+        .chunks_exact_mut(4)
+        .zip([0x4349_E22B_u32, 4_000, 6_000])
+    {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    let [a, b] = player.cells();
+    // SAFETY: the verified 1.0.2.1 native takes the live ped and this aligned request by pointer.
+    unsafe { natives.call::<1>(0x54B6_2956_7F80_CD9A, &[a, b, params.0.as_ptr() as u64]) }
+        .is_some_and(|[accepted]| accepted as u8 != 0)
+}
+
+pub fn set_wanted(natives: Natives, player: Player, level: u8) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: verified wanted native takes a live ped reference and a level from 0 to 6.
+    level <= 6 && unsafe { natives.call_void(0x88C9_7E5E_37D8_2C5F, &[a, b, level.into()]) }
+}
+
 pub fn invisible(natives: Natives, player: Player) -> Option<bool> {
     // SAFETY: IS_ENTITY_VISIBLE takes the live player's two reference cells.
     unsafe { natives.call::<1>(0x805B_FB35_0036_9134, &player.cells()) }

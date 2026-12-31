@@ -7,6 +7,7 @@ mod preset;
 mod pursuit;
 mod spawn_seat;
 mod travel;
+mod waypoints;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -25,15 +26,20 @@ const PAD_OPEN: u32 = PAD_RIGHT_SHOULDER | PAD_DPAD_DOWN;
 const PAD_PAGING: u32 = PAD_LEFT_SHOULDER | PAD_RIGHT_SHOULDER;
 const THEMES: &[&str] = &["Modern", "Classic"];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Page {
     #[default]
     Main,
     Player,
+    Health,
+    Wanted,
     Vehicle,
     Spawner,
     Teleport,
     SavedLocations,
+    WaypointManager,
+    WaypointPresets,
+    SavedWaypoints,
     World,
     WeatherPresets,
     Weapons,
@@ -44,6 +50,7 @@ enum Page {
 enum Item {
     Page(Page),
     Action(Action),
+    SaveWaypoint,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +60,7 @@ enum Request {
     RunScript(usize),
     StopScript,
     SaveLocation,
+    SaveWaypoint,
 }
 
 impl Page {
@@ -60,10 +68,15 @@ impl Page {
         match self {
             Self::Main => "Main Menu",
             Self::Player => "Player",
+            Self::Health => "Health & Recovery",
+            Self::Wanted => "Set Wanted Level",
             Self::Vehicle => "Vehicle",
             Self::Spawner => "Vehicle Spawner",
             Self::Teleport => "Teleport",
             Self::SavedLocations => "Saved Locations",
+            Self::WaypointManager => "Waypoint Manager",
+            Self::WaypointPresets => "Menyoo Landmarks",
+            Self::SavedWaypoints => "Saved Waypoints",
             Self::World => "World",
             Self::WeatherPresets => "All Weather Presets",
             Self::Weapons => "Weapons",
@@ -84,12 +97,33 @@ impl Page {
                 ("Scripts & Macros", Open(Self::Scripts)),
             ],
             Self::Player => &[
-                ("Restore Health", Do(Heal)),
+                ("Heal & Refill", Do(Heal)),
                 ("Clear Wanted Level", Do(ClearWanted)),
                 ("Toggle God Mode", Do(GodMode(None))),
                 ("Toggle Never Wanted", Do(NeverWanted(None))),
+                ("Health & Recovery", Open(Self::Health)),
+                ("Set Wanted Level", Open(Self::Wanted)),
                 ("Toggle Invisibility", Do(Invisibility)),
                 ("Wipe Heat", Do(WipeHeat)),
+            ],
+            Self::Health => &[
+                ("Heal & Refill", Do(Heal)),
+                ("Refill Stamina", Do(RefillStamina)),
+                ("Infinite Stamina", Do(InfiniteStamina)),
+                ("Unstick Player", Do(Unstick)),
+                ("Refill Focus", Do(RefillFocus)),
+                ("Infinite Focus", Do(InfiniteFocus)),
+                ("Never Drown", Do(NeverDrown)),
+                ("Force Ragdoll", Do(ForceRagdoll)),
+            ],
+            Self::Wanted => &[
+                ("Clear Pursuit", Do(SetWanted(0))),
+                ("1 Star", Do(SetWanted(1))),
+                ("2 Stars", Do(SetWanted(2))),
+                ("3 Stars", Do(SetWanted(3))),
+                ("4 Stars", Do(SetWanted(4))),
+                ("5 Stars", Do(SetWanted(5))),
+                ("6 Stars", Do(SetWanted(6))),
             ],
             Self::Vehicle => &[
                 ("Vehicle Spawner", Open(Self::Spawner)),
@@ -106,8 +140,16 @@ impl Page {
                 ("Teleport to Waypoint", Do(Waypoint)),
                 ("Remember Current Location", Do(SaveLocation)),
                 ("Return to Remembered Location", Do(ReturnToLocation)),
+                ("Waypoint Manager", Open(Self::WaypointManager)),
                 ("Saved Locations", Open(Self::SavedLocations)),
             ],
+            Self::WaypointManager => &[
+                ("Menyoo Landmarks", Open(Self::WaypointPresets)),
+                ("Saved Waypoints", Open(Self::SavedWaypoints)),
+                ("Save Active Map Pin", Item::SaveWaypoint),
+                ("Clear Map Pin", Do(ClearWaypoint)),
+            ],
+            Self::WaypointPresets | Self::SavedWaypoints => &[],
             Self::World => &[
                 ("Dawn", Do(SetTime(6, 0, 0))),
                 ("Noon", Do(SetTime(12, 0, 0))),
@@ -149,6 +191,9 @@ struct Menu {
     tires: Option<bool>,
     locked: Option<bool>,
     invisible: Option<bool>,
+    stamina: Option<bool>,
+    focus_infinite: bool,
+    never_drown: Option<bool>,
     clock_frozen: Option<bool>,
 }
 
@@ -165,6 +210,9 @@ impl Menu {
             Action::BulletproofTires => self.tires,
             Action::LockDoors => self.locked,
             Action::Invisibility => self.invisible,
+            Action::InfiniteStamina => self.stamina,
+            Action::InfiniteFocus => Some(self.focus_infinite),
+            Action::NeverDrown => self.never_drown,
             Action::FreezeClock => self.clock_frozen,
             _ => return None,
         })
@@ -182,11 +230,25 @@ impl Menu {
         self.selected = 0;
     }
 
+    fn back_to(&mut self, parent: Page) {
+        let child = self.page;
+        self.visit(parent);
+        if let Some(row) = parent
+            .rows()
+            .iter()
+            .position(|&(_, item)| matches!(item, Item::Page(page) if page == child))
+        {
+            self.selected = row;
+        }
+    }
+
     fn count(&self, vehicles: usize, scripts: usize) -> usize {
         match self.page {
             Page::Spawner => vehicles,
             Page::Scripts => scripts + 1,
             Page::SavedLocations => self.saved_locations.len() + 1,
+            Page::SavedWaypoints => self.saved_locations.len() + 1,
+            Page::WaypointPresets => waypoints::PRESETS.len(),
             Page::WeatherPresets => pengvin_kit::WEATHERS.len(),
             page => page.rows().len(),
         }
@@ -199,6 +261,9 @@ impl Menu {
                 Page::Main => self.open = false,
                 Page::Spawner => self.visit(Page::Vehicle),
                 Page::SavedLocations => self.visit(Page::Teleport),
+                Page::WaypointManager => self.back_to(Page::Teleport),
+                Page::WaypointPresets | Page::SavedWaypoints => self.back_to(Page::WaypointManager),
+                Page::Health | Page::Wanted => self.back_to(Page::Player),
                 Page::WeatherPresets => self.visit(Page::World),
                 _ => self.visit(Page::Main),
             },
@@ -211,6 +276,18 @@ impl Menu {
                     self.queued = Some(Request::Spawn(self.selected));
                 }
                 Page::Spawner => {}
+                Page::WaypointPresets => {
+                    let [x, y, z] = waypoints::PRESETS[self.selected].1;
+                    self.queued = Some(Request::Action(Action::PlaceWaypoint(Vec3::new(x, y, z))));
+                }
+                Page::SavedWaypoints => {
+                    self.queued = Some(match self.selected.checked_sub(1) {
+                        Some(index) => {
+                            Request::Action(Action::PlaceWaypoint(self.saved_locations[index].pos))
+                        }
+                        None => Request::SaveWaypoint,
+                    });
+                }
                 Page::WeatherPresets => {
                     self.queued = Some(Request::Action(Action::Weather(
                         pengvin_kit::WEATHERS[self.selected],
@@ -232,6 +309,7 @@ impl Menu {
                 }
                 page => match page.rows()[self.selected].1 {
                     Item::Page(page) => self.visit(page),
+                    Item::SaveWaypoint => self.queued = Some(Request::SaveWaypoint),
                     Item::Action(action) => self.queued = Some(Request::Action(action)),
                 },
             },
@@ -312,10 +390,13 @@ impl Menyoo {
             .filter(|ground| (ground - from.z).abs() <= 3.0)
             .ok_or("Face a clear stretch of ground")?;
         let target = Vec3::new(x, y, z + 0.3);
-        if self.seat_in_spawn.get() {
-            let snapshot = spawn_seat::Snapshot::take(self.host, player, vehicle.key, target);
+        {
+            let seat_player = self.seat_in_spawn.get();
+            let snapshot = seat_player
+                .then(|| spawn_seat::Snapshot::take(self.host, player, vehicle.key, target))
+                .flatten();
             let mut menu = self.menu.lock().unwrap();
-            menu.seat_unavailable = snapshot.is_none();
+            menu.seat_unavailable = seat_player && snapshot.is_none();
             menu.seat = snapshot.map(|snapshot| (snapshot, entry.options));
         }
         let order = format!("{} {x} {y} {} {heading}", vehicle.key, target.z);
@@ -403,7 +484,7 @@ impl NativeMod for Menyoo {
     }
 
     fn tick(&self, _frame: u32, dt: f64, player_ready: bool) {
-        let (request, show_weapons, show_player, show_vehicle, show_world, seat) = {
+        let (request, show_weapons, show_player, show_health, show_vehicle, show_world, seat) = {
             let mut menu = self.menu.lock().unwrap();
             if menu.open {
                 let input = self.host.input();
@@ -423,6 +504,7 @@ impl NativeMod for Menyoo {
                 request,
                 menu.open && matches!(menu.page, Page::Weapons),
                 menu.open && matches!(menu.page, Page::Player),
+                menu.open && matches!(menu.page, Page::Health),
                 menu.open && matches!(menu.page, Page::Vehicle),
                 menu.open && matches!(menu.page, Page::World),
                 if std::mem::take(&mut menu.seat_ready) {
@@ -464,10 +546,14 @@ impl NativeMod for Menyoo {
             && !trainer.active()
             && !show_weapons
             && !show_player
+            && !show_health
             && !show_vehicle
             && !show_world
             && seat.is_none()
-            && !matches!(request, Some(Request::Action(_) | Request::SaveLocation))
+            && !matches!(
+                request,
+                Some(Request::Action(_) | Request::SaveLocation | Request::SaveWaypoint)
+            )
         {
             return;
         }
@@ -481,33 +567,37 @@ impl NativeMod for Menyoo {
         if let Some(status) = trainer.poll_wipe(self.host, player, dt) {
             self.menu.lock().unwrap().status = status.into();
         }
+        if let Some(status) = trainer.poll_wanted(player, dt) {
+            self.menu.lock().unwrap().status = status;
+        }
         if ready && let Some(result) = trainer.confirm_tracker(natives, dt) {
             self.menu.lock().unwrap().status = result.into();
         }
-        if let Some((seat, options)) = seat {
-            let result = player
-                .ok_or("Spawned; player no longer available for seating")
-                .and_then(|player| seat.seat(self.host, player));
-            let status = match result {
-                Ok(vehicle) => {
-                    let applied = options.apply(natives, vehicle);
-                    if !applied {
-                        self.host.log(
-                            LogLevel::Warn,
-                            "The game refused one or more vehicle preset settings",
-                        );
-                    }
-                    if options.disable_tracker != Some(false) {
-                        trainer.spawned_tracker(natives, vehicle)
-                    } else if applied {
-                        "Driver seat requested; preset keeps its tracker"
-                    } else {
-                        "Driver seat requested; some preset settings were refused"
-                    }
+        if let Some((snapshot, options)) = seat {
+            let result = (|| {
+                let player = player.ok_or("Spawned; player unavailable for identification")?;
+                let spawn = snapshot.identify(self.host, player)?;
+                spawn.seat(self.host, player)?;
+                let vehicle = spawn.cells();
+                let applied = options.apply(natives, vehicle);
+                if !applied {
+                    self.host.log(
+                        LogLevel::Warn,
+                        "The game refused one or more vehicle preset settings",
+                    );
                 }
-                Err(why) => why,
-            };
-            self.menu.lock().unwrap().report(status);
+                Ok(if options.disable_tracker != Some(false) {
+                    trainer.spawned_tracker(natives, vehicle)
+                } else if applied {
+                    "Driver seat requested; preset keeps its tracker"
+                } else {
+                    "Driver seat requested; some preset settings were refused"
+                })
+            })();
+            self.menu
+                .lock()
+                .unwrap()
+                .report(result.unwrap_or_else(|why| why));
         }
         if let Some((source, result)) = trainer.poll_travel(natives, game, player, dt) {
             self.menu.lock().unwrap().status = match (source, result) {
@@ -518,10 +608,15 @@ impl NativeMod for Menyoo {
                 (_, Ok(message) | Err(message)) => message.into(),
             };
         }
-        if matches!(request, Some(Request::SaveLocation)) {
-            let pos = player
-                .filter(|player| player.is_on_foot() && !player.is_swimming())
-                .and_then(|player| player.position());
+        if matches!(request, Some(Request::SaveLocation | Request::SaveWaypoint)) {
+            let waypoint = matches!(request, Some(Request::SaveWaypoint));
+            let pos = if waypoint {
+                ready.then(|| game.waypoint()).flatten()
+            } else {
+                player
+                    .filter(|player| player.is_on_foot() && !player.is_swimming())
+                    .and_then(|player| player.position())
+            };
             if let Some(pos) = pos {
                 let name = locations::next_name(&self.menu.lock().unwrap().saved_locations);
                 let path = Path::new(self.host.data_dir()).join("Favourites.ini");
@@ -536,12 +631,19 @@ impl NativeMod for Menyoo {
                     Err(err) => format!("Couldn't save location: {err}"),
                 };
             } else {
-                self.menu.lock().unwrap().status = "Stand on foot on dry ground".into();
+                self.menu.lock().unwrap().status = if waypoint {
+                    "Place a map pin first"
+                } else {
+                    "Stand on foot on dry ground"
+                }
+                .into();
             }
         } else if let Some(Request::Action(action)) = request {
             let result = player
                 .ok_or("Wait until story mode is ready")
-                .and_then(|player| trainer.run(self.host, game, player, action, ActionSource::Menu));
+                .and_then(|player| {
+                    trainer.run(self.host, game, player, action, ActionSource::Menu)
+                });
             self.menu.lock().unwrap().status = result.unwrap_or_else(|why| why).into();
         } else if !trainer.travel_active()
             && let Some(player) = player
@@ -567,13 +669,32 @@ impl NativeMod for Menyoo {
         }
         // Skip player writes while the title is loading or switching characters.
         if ready {
-            trainer.maintain(player);
+            trainer.maintain(natives, player, dt);
         }
         if show_player {
             let invisible = player.and_then(|player| native_actions::invisible(natives, player));
             let mut menu = self.menu.lock().unwrap();
             menu.player_toggles = trainer.player_toggles();
             menu.invisible = invisible;
+        }
+        if show_health {
+            let stamina = player.and_then(|player| {
+                native_actions::ped_flag(natives, player, native_actions::INFINITE_STAMINA)
+            });
+            let never_drown = player.and_then(|player| {
+                let water =
+                    native_actions::ped_flag(natives, player, native_actions::DROWNS_IN_WATER)?;
+                let sinking = native_actions::ped_flag(
+                    natives,
+                    player,
+                    native_actions::DROWNS_IN_SINKING_VEHICLE,
+                )?;
+                (water == sinking).then_some(!water)
+            });
+            let mut menu = self.menu.lock().unwrap();
+            menu.stamina = stamina;
+            menu.focus_infinite = trainer.infinite_focus();
+            menu.never_drown = never_drown;
         }
         if show_vehicle {
             let vehicle = player.and_then(|player| player.vehicle());
@@ -690,6 +811,16 @@ impl NativeMod for Menyoo {
             0.85,
             [0.85, 0.89, 1.0, 1.0],
         );
+        if count > ROWS {
+            screen.text(
+                x + width - 48.0 * scale,
+                y + 32.0 * scale,
+                &format!("{}/{}", menu.selected + 1, count),
+                0.85 * scale,
+                [0.85, 0.89, 1.0, 1.0],
+                1,
+            );
+        }
         for (row, index) in (first..end).enumerate() {
             let label = match menu.page {
                 Page::Spawner => self.entries[index].label.as_str(),
@@ -697,6 +828,9 @@ impl NativeMod for Menyoo {
                 Page::Scripts => self.scripts[index - 1].name.as_str(),
                 Page::SavedLocations if index == 0 => "Save This Location",
                 Page::SavedLocations => menu.saved_locations[index - 1].name.as_str(),
+                Page::SavedWaypoints if index == 0 => "Save Active Map Pin",
+                Page::SavedWaypoints => menu.saved_locations[index - 1].name.as_str(),
+                Page::WaypointPresets => waypoints::PRESETS[index].0,
                 Page::WeatherPresets => pengvin_kit::WEATHERS[index],
                 _ => options[index].0,
             };
@@ -711,6 +845,16 @@ impl NativeMod for Menyoo {
                 [1.0; 4]
             };
             text(top + 4.0 * scale, label, 0.95, color);
+            if matches!(options.get(index), Some((_, Item::Page(_)))) {
+                screen.text(
+                    x + width - 24.0 * scale,
+                    top + 4.0 * scale,
+                    ">",
+                    0.95 * scale,
+                    color,
+                    1,
+                );
+            }
             if let Some(value) = options
                 .get(index)
                 .and_then(|(_, item)| menu.toggle_indicator(*item))
@@ -940,12 +1084,30 @@ mod tests {
     #[test]
     fn controller_opens_menu_and_player_actions_change_the_title() {
         let title = Title::start::<Menyoo>();
+        title.answer("0x76405DE098A97F2F", |_| []);
+        title.answer("0x9B2B5774602469A3", |args| {
+            [if args[2] == 2 {
+                u64::from(35.0_f32.to_bits())
+            } else {
+                0
+            }]
+        });
+        title.answer("0xC3357AF4A6E5DEC9", |_| []);
         title.world().player.health = 31;
         title.world().player.wanted_level = 3;
         assert_eq!(title.press_pad(PAD_OPEN), PAD_OPEN);
         assert_eq!(title.press_pad(PAD_A), PAD_A);
         title.press_pad(PAD_A);
         assert_eq!(title.world().player.health, 200);
+        let [a, b] = pengvin_test::PLAYER;
+        assert_eq!(
+            title.calls("0x76405DE098A97F2F"),
+            [vec![a, b, u64::from(100.0_f32.to_bits())]]
+        );
+        assert_eq!(
+            title.calls("0xC3357AF4A6E5DEC9"),
+            [vec![a, b, u64::from(35.0_f32.to_bits()), 2]]
+        );
         title.press_pad(PAD_DPAD_DOWN);
         title.press_pad(PAD_A);
         assert_eq!(title.world().player.wanted_level, 0);
@@ -956,6 +1118,254 @@ mod tests {
         title.press_pad(PAD_A);
         assert!(!title.world().player.invincible);
         assert!(!title.draw().texts().contains(&"ON"));
+    }
+
+    #[test]
+    fn health_page_toggles_live_stamina_and_only_unsticks_on_dry_land() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let stamina = Arc::new(AtomicU64::new(0));
+        let get = Arc::clone(&stamina);
+        title.answer("0x376D4AEC811ACEE7", move |_| [get.load(Relaxed)]);
+        let set = Arc::clone(&stamina);
+        title.answer("0x40BE3B9CE6EC01B3", move |args| {
+            assert_eq!(&args[..2], &pengvin_test::PLAYER);
+            assert_eq!(args[2], 540);
+            set.store(args[3], Relaxed);
+            []
+        });
+        title.answer("0x834CDF67555CB075", |_| []);
+        for vk in [
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert_eq!(stamina.load(Relaxed), 1);
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!(stamina.load(Relaxed), 0);
+        title.world().player.swimming = true;
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(title.calls("0x834CDF67555CB075").is_empty());
+        title.world().player.swimming = false;
+        title.press(VK_RETURN);
+        let [a, b] = pengvin_test::PLAYER;
+        assert_eq!(title.calls("0x834CDF67555CB075"), [vec![a, b, 1, 1]]);
+    }
+
+    #[test]
+    fn never_drown_does_not_change_stamina_and_ragdoll_uses_relax_params() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let drowns = Arc::new([AtomicU64::new(1), AtomicU64::new(1)]);
+        let state = Arc::clone(&drowns);
+        title.answer("0x376D4AEC811ACEE7", move |args| {
+            let index = match args[2] {
+                211 => 0,
+                213 => 1,
+                _ => return [0],
+            };
+            [state[index].load(Relaxed)]
+        });
+        let state = Arc::clone(&drowns);
+        title.answer("0x40BE3B9CE6EC01B3", move |args| {
+            let index = match args[2] {
+                211 => 0,
+                213 => 1,
+                flag => panic!("unexpected ped flag {flag}"),
+            };
+            state[index].store(args[3], Relaxed);
+            []
+        });
+        title.answer("0x54B629567F80CD9A", |args| {
+            assert_eq!(&args[..2], &pengvin_test::PLAYER);
+            // SAFETY: the trainer passes a live aligned RagdollParams for this synchronous call.
+            let words = unsafe { std::slice::from_raw_parts(args[2] as *const u32, 32) };
+            assert_eq!(&words[..4], &[0x4349_E22B, 4_000, 6_000, 0]);
+            assert!(words[4..].iter().all(|&word| word == 0));
+            [1]
+        });
+        for vk in [
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert_eq!([drowns[0].load(Relaxed), drowns[1].load(Relaxed)], [0, 0]);
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!([drowns[0].load(Relaxed), drowns[1].load(Relaxed)], [1, 1]);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Ragdoll requested"));
+    }
+
+    #[test]
+    fn focus_refill_respects_unlock_and_continuous_charge_stops_when_disabled() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let state = Arc::clone(&unlocked);
+        title.answer("0xA062B76B21937A68", move |_| {
+            [u64::from(state.load(Relaxed))]
+        });
+        let meter = Arc::new(AtomicU32::new(1));
+        let state = Arc::clone(&meter);
+        title.answer("0xCB46515410D66217", move |_| {
+            [u64::from((state.load(Relaxed) as f32).to_bits())]
+        });
+        let state = Arc::clone(&meter);
+        title.answer("0x8C63A2329E25363C", move |args| {
+            assert_eq!(&args[..2], &pengvin_test::PLAYER);
+            assert_eq!(&args[2..], &[0, u64::from(100.0_f32.to_bits()), 1, 0]);
+            state.store((state.load(Relaxed) + 7).min(13), Relaxed);
+            []
+        });
+        title.answer("0x376D4AEC811ACEE7", |_| [0]);
+        for vk in [
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP,
+            VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert!(title.calls("0x8C63A2329E25363C").is_empty());
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Focus is unavailable or not unlocked")
+        );
+        unlocked.store(true, Relaxed);
+        title.press(VK_RETURN);
+        assert_eq!(meter.load(Relaxed), 13);
+        assert_eq!(title.calls("0x8C63A2329E25363C").len(), 3);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        title.wait(600);
+        assert!(title.calls("0x8C63A2329E25363C").len() > 4);
+        title.press(VK_RETURN);
+        let count = title.calls("0x8C63A2329E25363C").len();
+        title.wait(600);
+        assert_eq!(title.calls("0x8C63A2329E25363C").len(), count);
+    }
+
+    #[test]
+    fn wanted_picker_sets_six_stars_without_changing_the_cap() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let wanted = Arc::new(AtomicU64::new(0));
+        let read = Arc::clone(&wanted);
+        title.answer("0xF6740262543ACD06", move |_| [read.load(Relaxed)]);
+        let clear = Arc::clone(&wanted);
+        title.answer("0x6D738559B1B46693", move |_| {
+            clear.store(0, Relaxed);
+            []
+        });
+        let write = Arc::clone(&wanted);
+        title.answer("0x88C97E5E37D82C5F", move |args| {
+            write.store(args[2], Relaxed);
+            []
+        });
+        for vk in [
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        let [a, b] = pengvin_test::PLAYER;
+        assert_eq!(title.calls("0x88C97E5E37D82C5F"), [vec![a, b, 6]]);
+        assert!(title.calls("0x11DC91E6D75B42D3").is_empty());
+        title.wait(300);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Wanted level set to 6 stars")
+        );
+        title.press(VK_BACK);
+        title.press(VK_UP);
+        title.press(VK_UP);
+        title.press(VK_RETURN);
+        title.press(VK_DOWN);
+        title.press(VK_DOWN);
+        title.press(VK_RETURN);
+        title.press(VK_UP);
+        title.press(VK_RETURN);
+        assert_eq!(title.calls("0x88C97E5E37D82C5F").len(), 1);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Turn off Never Wanted first")
+        );
+    }
+
+    #[test]
+    fn wanted_picker_clears_before_lowering_and_confirms_the_result() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let wanted = Arc::new(AtomicU64::new(3));
+        let read = Arc::clone(&wanted);
+        title.answer("0xF6740262543ACD06", move |_| [read.load(Relaxed)]);
+        let clear = Arc::clone(&wanted);
+        title.answer("0x6D738559B1B46693", move |_| {
+            clear.store(0, Relaxed);
+            []
+        });
+        let write = Arc::clone(&wanted);
+        title.answer("0x88C97E5E37D82C5F", move |args| {
+            write.store(args[2], Relaxed);
+            []
+        });
+        for vk in [
+            VK_F7, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert_eq!(title.calls("0x6D738559B1B46693").len(), 1);
+        let [a, b] = pengvin_test::PLAYER;
+        assert_eq!(title.calls("0x88C97E5E37D82C5F"), [vec![a, b, 1]]);
+        assert!(title.draw().texts().contains(&"Setting wanted level..."));
+        title.wait(300);
+        assert!(title.draw().texts().contains(&"Wanted level set to 1 star"));
+    }
+
+    #[test]
+    fn waypoint_manager_places_presets_and_saved_pins_without_moving_the_player() {
+        let title = Title::start::<Menyoo>();
+        title.answer("0x43D5F41AED047FF0", |_| []);
+        title.answer("0xFDF2CBC60573BE17", |_| []);
+        let origin = title.world().player.position;
+        for vk in [
+            VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        let unpacked = |pos: [f32; 3]| {
+            let [x, y, z] = pos.map(|axis| u64::from(axis.to_bits()));
+            vec![x, y, z, 0]
+        };
+        assert_eq!(
+            title.calls("0x43D5F41AED047FF0"),
+            [unpacked(waypoints::PRESETS[0].1)]
+        );
+        for vk in [VK_BACK, VK_DOWN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"Place a map pin first"));
+        let pin = [125.5, -540.25, 2.0];
+        title.world().waypoint = Some(pin);
+        title.press(VK_RETURN);
+        let saved = locations::load(&title.data_dir().join("Favourites.ini")).unwrap();
+        assert_eq!(saved[0].pos, Vec3::new(pin[0], pin[1], pin[2]));
+        for vk in [VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert_eq!(title.calls("0x43D5F41AED047FF0")[1], unpacked(pin));
+        for vk in [VK_BACK, VK_DOWN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert_eq!(title.calls("0xFDF2CBC60573BE17"), [Vec::<u64>::new()]);
+        assert_eq!(title.world().player.position, origin);
     }
 
     #[test]
@@ -1427,7 +1837,11 @@ mod tests {
         let (first, second) = (Arc::clone(&first_removed), Arc::clone(&second_removed));
         title.answer("0x5F92584040AFFA8B", move |args| {
             let removed = if args[..2] == FIRST { &first } else { &second };
-            [if removed.load(Relaxed) { 0 } else { 0x3A40_2C7E }]
+            [if removed.load(Relaxed) {
+                0
+            } else {
+                0x3A40_2C7E
+            }]
         });
         title.answer("0xBAF45734DD937C4E", move |args| {
             let removed = if args[..2] == FIRST {
@@ -1443,10 +1857,7 @@ mod tests {
 
         let reads = title.calls("0x5F92584040AFFA8B");
         for vehicle in [FIRST, SECOND] {
-            assert_eq!(
-                reads.iter().filter(|args| args[..2] == vehicle).count(),
-                2
-            );
+            assert_eq!(reads.iter().filter(|args| args[..2] == vehicle).count(), 2);
         }
     }
 

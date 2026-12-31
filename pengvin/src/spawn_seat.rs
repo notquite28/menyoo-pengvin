@@ -1,4 +1,4 @@
-use pengvin_kit::pengvin_mod::hooks::Memory;
+use pengvin_kit::pengvin_mod::hooks::{Memory, Natives};
 use pengvin_kit::prelude::{Host, Player, Vec3};
 
 // Title 1.0.2.1. Pool layout and result filtering from Topper Trainer's vehicle_spawn.cpp;
@@ -21,6 +21,60 @@ struct Pool {
     storage: usize,
     slots: usize,
     capacity: usize,
+}
+
+#[repr(align(16))]
+struct VehicleRef([u64; 2]);
+
+#[derive(Clone, Copy)]
+pub struct TrackedSpawn {
+    pool: Pool,
+    slot_addr: usize,
+    slot: u32,
+    guid: [u64; 2],
+}
+
+impl TrackedSpawn {
+    pub fn cells(self) -> [u64; 2] {
+        self.guid
+    }
+
+    fn same_slot(self, host: Host) -> bool {
+        pool(host) == Some(self.pool)
+            && bytes(host.memory(), self.slot_addr).map(u32::from_le_bytes) == Some(self.slot)
+    }
+
+    pub fn seat(self, host: Host, player: Player) -> Result<(), &'static str> {
+        if !player.is_on_foot() || player.is_swimming() {
+            return Err("Spawned; player no longer available for seating");
+        }
+        if !self.same_slot(host) || !driver_empty(host.natives(), self.guid) {
+            return Err("Spawned; driver seat not available");
+        }
+        let [a, b] = player.cells();
+        let [c, d] = self.guid;
+        // SAFETY: the stock route::seat uses the two live handles and signed seat index.
+        if !unsafe {
+            host.natives()
+                .call_void(SEAT, &[a, b, c, d, u64::from(u32::MAX)])
+        } {
+            return Err("Spawned; the game refused the seat request");
+        }
+        Ok(())
+    }
+}
+
+fn exists(natives: Natives, guid: [u64; 2]) -> Option<bool> {
+    // SAFETY: DOES_ENTITY_EXIST takes the two reference cells.
+    unsafe { natives.call::<1>(EXISTS, &guid) }.map(|[yes]| yes as u8 != 0)
+}
+
+fn driver_empty(natives: Natives, [a, b]: [u64; 2]) -> bool {
+    // SAFETY: GET_PED_IN_VEHICLE_SEAT takes the vehicle cells and driver seat index.
+    matches!(
+        unsafe { natives.call::<2>(DRIVER, &[a, b, u64::from(u32::MAX)]) },
+        Some([0, 0])
+    )
 }
 
 pub struct Snapshot {
@@ -94,13 +148,9 @@ impl Snapshot {
         })
     }
 
-    pub fn seat(self, host: Host, player: Player) -> Result<[u64; 2], &'static str> {
-        if player.cells() != self.player
-            || player.is_dead()
-            || !player.is_on_foot()
-            || player.is_swimming()
-        {
-            return Err("Spawned; player no longer available for seating");
+    pub fn identify(self, host: Host, player: Player) -> Result<TrackedSpawn, &'static str> {
+        if player.cells() != self.player {
+            return Err("Spawned; player changed before the car was identified");
         }
         let pool = pool(host)
             .filter(|pool| *pool == self.pool)
@@ -146,9 +196,7 @@ impl Snapshot {
             if !stable() {
                 continue;
             }
-            #[repr(align(16))]
-            struct Ref([u64; 2]);
-            let mut guid = Ref([0; 2]);
+            let mut guid = VehicleRef([0; 2]);
             // SAFETY: the checked 1.0.2.1 constructor takes a live pool entity and an aligned
             // two-cell output. The slot generation was rechecked, and the host guards the call.
             if unsafe {
@@ -175,28 +223,22 @@ impl Snapshot {
             let distance = pos.distance(self.target);
             if !distance.is_finite()
                 || distance > 6.0
-                || !unsafe { natives.call::<1>(EXISTS, &guid.0) }
-                    .is_some_and(|[yes]| yes as u8 != 0)
+                || exists(natives, guid.0) != Some(true)
                 || !stable()
             {
                 continue;
             }
-            unique_candidate(&mut found, (guid.0, slot_addr, slot))?;
+            unique_candidate(
+                &mut found,
+                TrackedSpawn {
+                    pool,
+                    slot_addr,
+                    slot,
+                    guid: guid.0,
+                },
+            )?;
         }
-        let ([c, d], addr, slot) = found.ok_or("Spawned; could not identify the new vehicle")?;
-        // SAFETY: driver query takes a live two-cell vehicle reference and a signed seat index.
-        let driver = unsafe { natives.call::<2>(DRIVER, &[c, d, u64::from(u32::MAX)]) };
-        if !matches!(driver, Some([0, _]))
-            || bytes(memory, addr).map(u32::from_le_bytes) != Some(slot)
-        {
-            return Err("Spawned; driver seat not available");
-        }
-        let [a, b] = player.cells();
-        // SAFETY: same five-cell layout used by PengVIn's stock route::seat, seat -1.
-        if !unsafe { natives.call_void(SEAT, &[a, b, c, d, u64::from(u32::MAX)]) } {
-            return Err("Spawned; the game refused the seat request");
-        }
-        Ok([c, d])
+        found.ok_or("Spawned; could not identify the new vehicle")
     }
 }
 
@@ -211,6 +253,7 @@ fn unique_candidate<T>(found: &mut Option<T>, candidate: T) -> Result<(), &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn ignores_existing_and_freed_slots() {
         let old = [MASK, MASK | (1 << 20), MASK, 1]
