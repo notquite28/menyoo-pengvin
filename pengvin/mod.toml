@@ -1,0 +1,7 @@
+name = "Menyoo for PengVIn"
+version = "4.3.2-pengvin.6"
+author = "joeplenty (Menyoo DX12)"
+description = "Story-mode trainer with vehicle, player, weapon, teleport and world tools."
+library = "libmenyoo_pengvin.so"
+abi = "1.9"
+enabled = false
