@@ -1,5 +1,5 @@
 name = "Menyoo for PengVIn"
-version = "4.3.2-pengvin.45"
+version = "4.3.2-pengvin.46"
 author = "quiet (original Menyoo DX12 by joeplenty)"
 description = "Story-mode trainer with vehicle, player, weapon, teleport and world tools."
 library = "libmenyoo_pengvin.so"

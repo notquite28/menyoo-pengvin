@@ -13,7 +13,7 @@ A native Linux trainer for GTA VI story mode. It runs as a PengVIn mod without a
 
 You need Linux x86-64, GTA VI title build `1.0.2.1`, and a PengVIn build with mod ABI `1.9`.
 
-If you have a Linux release archive, extract its `menyoo-pengvin/` folder into the mods directory selected in the PengVIn launcher. Otherwise, build from the repository root with Rust `1.89` or newer:
+Download the Linux archive from [GitHub Releases](https://github.com/notquite28/menyoo-pengvin/releases/latest) and extract its `menyoo-pengvin/` folder into the mods directory selected in the PengVIn launcher. To build from source, run this from the repository root with Rust `1.89` or newer:
 
 ```sh
 cargo build --manifest-path pengvin/Cargo.toml --release --locked
@@ -28,6 +28,7 @@ Create `menyoo-pengvin/` in that same mods directory and copy `pengvin/mod.toml`
 | Open or close the menu | `F7` | `RB` + D-pad Down |
 | Navigate or change a value | Arrow keys | D-pad |
 | Select / go back | Enter / Backspace | A / B |
+| Search menu options | `Ctrl+F` while the menu is open | Select **Search...** and type on the keyboard |
 | Pin or unpin a favourite | Tab | Y |
 | Teleport to the active waypoint | `F6` | |
 

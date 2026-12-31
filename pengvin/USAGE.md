@@ -19,6 +19,8 @@ Back up your story save before changing cash, criminal history, body presets, or
 
 A selector changes the pending value. Use its **Apply** row where one is provided. For text fields, type on the keyboard. Confirm with Enter or A, or cancel with Esc or B. The menu footer shows action status; readouts and macro notifications appear below the panel.
 
+To find a menu option, select **Search...** on the main menu or press `Ctrl+F` from any open menu. Type part of an option or page name and confirm. Search ignores capitalization and matches all the words you enter. Select a result to jump to the original row without running it. For individual vehicle models, use **Vehicle Spawner → Search Vehicles...**.
+
 These hotkeys also work with the menu closed. Rebind them in PengVIn's mod hotkeys.
 
 | Default | Action |

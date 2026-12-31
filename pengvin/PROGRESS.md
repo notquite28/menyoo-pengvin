@@ -4,10 +4,11 @@ This page tracks the active port. The [archived Nightly notes](../docs/archive/p
 
 ## Current target
 
-The source manifests identify this build as `4.3.2-pengvin.45`. The port targets GTA VI title build `1.0.2.1` on Linux x86-64 with PengVIn mod ABI `1.9`. The changes below are in the source tree. They have not been verified in a new Nightly package or in-game run.
+Release `4.3.2-pengvin.46` targets GTA VI title build `1.0.2.1` on Linux x86-64 with PengVIn mod ABI `1.9`. This release has automated coverage; the Nightly checks below still need an in-game run.
 
 ## Recent source changes
 
+- **Search...** on the main menu and `Ctrl+F` find menu options and jump to the original row without running it. Search includes fixed commands on list pages, preserves the previous selection on Back, and shows action feedback while results are open.
 - Spawn seating checks that the tracked vehicle still exists. Pending ground teleports cancel if the player enters, leaves, or switches vehicles. An abandoned temporary file no longer blocks favourites saves.
 - Periodic hunger and core refills no longer zero metabolism field `0x374`. The one-shot reset is unchanged. Its effect on body height still needs an in-game check.
 - Cash receipts report the observed balance change. A partial deposit waits only for the accepted amount, and a completed transaction cannot settle twice. Cash page balance reads run about four times a second between explicit refreshes.
@@ -17,7 +18,7 @@ The source manifests identify this build as `4.3.2-pengvin.45`. The port targets
 
 ## Verification
 
-The latest code pass built the Linux mod, passed 89 targeted PengVIn tests, and passed Clippy for all PengVIn targets with warnings denied. The protocol pacing and stub parity tests passed. Locked Windows proxy dependency resolution passed, but the Windows binaries were not built in that pass.
+The Linux release uses the locked PengVIn manifest. The Windows and server workspace is separate and is not part of this release.
 
 Earlier stock Nightly runs confirmed that the menu loads, road vehicles spawn, manual tracker removal works, and Never Wanted, Infinite Ammo, No Reload, ammo refill, and long-distance teleport work. Those results do not verify the new changes.
 

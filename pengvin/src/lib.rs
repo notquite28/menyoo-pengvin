@@ -156,6 +156,7 @@ enum Page {
     #[default]
     Main,
     Favourites,
+    Search,
     Player,
     Health,
     Movement,
@@ -275,6 +276,7 @@ enum PromptKind {
     LicensePlate,
     ExactTravel,
     VehicleSearch,
+    MenuSearch,
     LoadoutName,
 }
 
@@ -284,6 +286,7 @@ impl PromptKind {
             Self::LicensePlate => "License plate (6 characters)",
             Self::ExactTravel => "Coordinates (X, Y, Z)",
             Self::VehicleSearch => "Search vehicles by name or model",
+            Self::MenuSearch => "Search menu options",
             Self::LoadoutName => "Loadout name (letters, digits, spaces, - and _)",
         }
     }
@@ -306,7 +309,7 @@ impl Prompt {
             {
                 self.buffer.push(ch);
             }
-            PromptKind::VehicleSearch
+            PromptKind::VehicleSearch | PromptKind::MenuSearch
                 if self.buffer.len() + ch.len_utf8() <= 96 && !ch.is_control() =>
             {
                 self.buffer.push(ch);
@@ -328,7 +331,7 @@ enum Item {
     Page(Page),
     Action(Action),
     Prompt(PromptKind),
-    SaveWaypoint,
+    Request(Request),
     SpawnerFilter(SpawnerFilter),
     WeatherGroup(usize),
     Selector(Selector),
@@ -459,6 +462,7 @@ impl Page {
         match self {
             Self::Main => "Main Menu",
             Self::Favourites => "Favourites",
+            Self::Search => "Search Results",
             Self::Player => "Player",
             Self::Health => "Health & Recovery",
             Self::Movement => "Movement & Physics",
@@ -556,6 +560,7 @@ impl Page {
                 ("Player", Open(Self::Player)),
                 ("Vehicle", Open(Self::Vehicle)),
                 ("Teleport", Open(Self::Teleport)),
+                ("Search...", Item::Prompt(PromptKind::MenuSearch)),
                 ("World", Open(Self::World)),
                 ("Weapons", Open(Self::Weapons)),
                 ("Scripts & Macros", Open(Self::Scripts)),
@@ -703,13 +708,11 @@ impl Page {
             Self::WaypointManager => &[
                 ("GTA VI Landmarks", Open(Self::WaypointPresets)),
                 ("Saved Waypoints", Open(Self::SavedWaypoints)),
-                ("Save Active Map Pin", Item::SaveWaypoint),
+                ("Save Active Map Pin", Item::Request(Request::SaveWaypoint)),
                 ("Clear Map Pin", Do(ClearWaypoint)),
             ],
-            Self::WaypointPresets
-            | Self::SavedWaypoints
-            | Self::LandmarkTeleport
-            | Self::DeleteLocation => &[],
+            Self::SavedWaypoints => &[("Save Active Map Pin", Item::Request(Request::SaveWaypoint))],
+            Self::WaypointPresets | Self::LandmarkTeleport | Self::DeleteLocation => &[],
             Self::World => &[
                 ("Time", Open(Self::WorldTime)),
                 ("Weather", Open(Self::WorldWeather)),
@@ -765,23 +768,51 @@ impl Page {
                 ("Toggle Infinite Ammo", Do(InfiniteAmmo)),
                 ("Toggle No Reload", Do(NoReload)),
             ],
+            Self::Loadouts => &[(
+                "Save Current Loadout...",
+                Item::Prompt(PromptKind::LoadoutName),
+            )],
             Self::WeaponLocker
             | Self::WeaponGrant
             | Self::AttachmentsAdd
             | Self::AttachmentsRemove
-            | Self::Loadouts
             | Self::LoadoutDelete => &[],
-            Self::Spawner | Self::SpawnerSearch | Self::Favourites => &[],
+            Self::Spawner | Self::SpawnerSearch | Self::Favourites | Self::Search => &[],
             Self::SpawnerFolders => SPAWNER_FOLDER_ROWS,
             Self::SpawnerCars => SPAWNER_CAR_ROWS,
             Self::SpawnerBikes => SPAWNER_BIKE_ROWS,
             Self::SpawnerAircraft => SPAWNER_AIRCRAFT_ROWS,
             Self::SpawnerSpecial => SPAWNER_SPECIAL_ROWS,
-            Self::Scripts
-            | Self::SavedLocations
-            | Self::WeatherGroup
-            | Self::Physique
-            | Self::OfficialPhysique => &[],
+            Self::Scripts => &[("Stop Running Script", Item::Request(Request::StopScript))],
+            Self::SavedLocations => &[("Save This Location", Item::Request(Request::SaveLocation))],
+            Self::WeatherGroup | Self::Physique | Self::OfficialPhysique => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MenuSearchHit {
+    page: Page,
+    row: usize,
+}
+
+fn collect_menu_matches(page: Page, query: &str, hits: &mut Vec<MenuSearchHit>) {
+    fn contains_term(text: &str, term: &str) -> bool {
+        text.as_bytes()
+            .windows(term.len())
+            .any(|bytes| bytes.eq_ignore_ascii_case(term.as_bytes()))
+    }
+
+    for (row, &(label, item)) in page.rows().iter().enumerate() {
+        if !matches!(item, Item::Prompt(PromptKind::MenuSearch))
+            && query.split_whitespace().all(|term| {
+                contains_term(label, term) || contains_term(page.title(), term)
+            })
+        {
+            hits.push(MenuSearchHit { page, row });
+        }
+        if let Item::Page(child) = item {
+            collect_menu_matches(child, query, hits);
         }
     }
 }
@@ -819,6 +850,8 @@ struct Menu {
     saved_locations: Vec<locations::Location>,
     favorites: Vec<Favorite>,
     favorites_load_failed: bool,
+    menu_matches: Vec<MenuSearchHit>,
+    search_origin: (Page, usize),
     spawner_filter: SpawnerFilter,
     vehicle_matches: Vec<usize>,
     weapons: Vec<weapon_ops::Weapon>,
@@ -1037,6 +1070,19 @@ impl Menu {
                 self.status = format!("{} vehicles match", self.vehicle_matches.len());
                 self.visit(Page::SpawnerSearch);
             }
+            PromptKind::MenuSearch => {
+                let query = prompt.buffer.trim();
+                if query.is_empty() {
+                    return;
+                }
+                if self.page != Page::Search {
+                    self.search_origin = (self.page, self.selected);
+                }
+                self.menu_matches.clear();
+                collect_menu_matches(Page::Main, query, &mut self.menu_matches);
+                self.status.clear();
+                self.visit(Page::Search);
+            }
         }
     }
 
@@ -1058,25 +1104,32 @@ impl Menu {
     }
 
     fn count(&self, catalog: &VehicleCatalog, scripts: usize) -> usize {
-        match self.page {
+        let list_count = match self.page {
             Page::Spawner => catalog.list(self.spawner_filter).len(),
             Page::SpawnerSearch => self.vehicle_matches.len().max(1),
-            Page::Scripts => scripts + 1,
+            Page::Search => self.menu_matches.len(),
+            Page::Scripts => scripts,
             Page::Favourites => self.favorites.len().max(1),
-            Page::SavedLocations => self.saved_locations.len() + 1,
+            Page::SavedLocations | Page::SavedWaypoints => self.saved_locations.len(),
             Page::DeleteLocation => self.saved_locations.len().max(1),
             Page::Physique => body::PRESET_LABELS.len(),
             Page::OfficialPhysique => body::OFFICIAL_PRESET_LABELS.len(),
-            Page::SavedWaypoints => self.saved_locations.len() + 1,
             Page::WaypointPresets | Page::LandmarkTeleport => waypoints::PRESETS.len(),
             Page::WeatherGroup => WEATHER_GROUPS[self.weather_group].1.len(),
             Page::WeaponLocker => self.owned_weapons.len().max(1),
             Page::WeaponGrant => self.weapons.len().max(1),
             Page::AttachmentsAdd | Page::AttachmentsRemove => self.attachments.len().max(1),
-            Page::Loadouts => self.loadouts.len() + 1,
+            Page::Loadouts => self.loadouts.len(),
             Page::LoadoutDelete => self.loadouts.len().max(1),
-            page => page.rows().len(),
-        }
+            _ => 0,
+        };
+        self.page.rows().len() + list_count
+    }
+
+    fn clamp_selection(&mut self, catalog: &VehicleCatalog, scripts: usize) {
+        self.selected = self
+            .selected
+            .min(self.count(catalog, scripts).saturating_sub(1));
     }
 
     fn navigate(&mut self, key: u8, repeat: bool, catalog: &VehicleCatalog, scripts: usize) {
@@ -1093,6 +1146,12 @@ impl Menu {
                     self.selected = SPAWNER_FOLDER_ROWS.len() - 1;
                 }
                 Page::Favourites => self.visit(Page::Main),
+                Page::Search => {
+                    let (page, selected) = self.search_origin;
+                    self.page = page;
+                    self.selected = selected;
+                    self.clamp_selection(catalog, scripts);
+                }
                 Page::SpawnerCars
                 | Page::SpawnerBikes
                 | Page::SpawnerAircraft
@@ -1140,129 +1199,101 @@ impl Menu {
                 }
             }
             VK_PRIOR => self.selected = self.selected.saturating_sub(ROWS),
-            VK_RETURN if !repeat && self.queued.is_none() => match self.page {
-                Page::Spawner if self.pending.is_none() => {
-                    if let Some(index) =
-                        catalog.list(self.spawner_filter).entry_index(self.selected)
-                    {
-                        self.queued = Some(Request::Spawn(index));
-                    }
+            VK_RETURN if !repeat && self.queued.is_none() => self.activate_selected(catalog),
+            _ => {}
+        }
+    }
+
+    fn activate_selected(&mut self, catalog: &VehicleCatalog) {
+        let rows = self.page.rows();
+        if let Some(&(_, item)) = rows.get(self.selected) {
+            self.activate_item(item);
+            return;
+        }
+        let index = self.selected - rows.len();
+        match self.page {
+            Page::Spawner if self.pending.is_none() => {
+                if let Some(index) = catalog.list(self.spawner_filter).entry_index(index) {
+                    self.queued = Some(Request::Spawn(index));
                 }
-                Page::Spawner => {}
-                Page::SpawnerSearch => {
-                    if self.pending.is_none()
-                        && let Some(&index) = self.vehicle_matches.get(self.selected)
-                    {
-                        self.queued = Some(Request::Spawn(index));
-                    }
+            }
+            Page::SpawnerSearch if self.pending.is_none() => {
+                if let Some(&index) = self.vehicle_matches.get(index) {
+                    self.queued = Some(Request::Spawn(index));
                 }
-                Page::WaypointPresets => {
-                    let [x, y, z] = waypoints::PRESETS[self.selected].1;
-                    self.queued = Some(Request::Action(Action::PlaceWaypoint(Vec3::new(x, y, z))));
+            }
+            Page::Search => {
+                if let Some(hit) = self.menu_matches.get(index).copied() {
+                    self.visit(hit.page);
+                    self.selected = hit.row;
                 }
-                Page::LandmarkTeleport => {
-                    let [x, y, z] = waypoints::PRESETS[self.selected].1;
-                    self.queued = Some(Request::Action(Action::Travel(Vec3::new(x, y, z))));
-                }
-                Page::SavedWaypoints => {
-                    self.queued = Some(match self.selected.checked_sub(1) {
-                        Some(index) => {
-                            Request::Action(Action::PlaceWaypoint(self.saved_locations[index].pos))
-                        }
-                        None => Request::SaveWaypoint,
-                    });
-                }
-                Page::WeatherGroup => {
-                    let index = WEATHER_GROUPS[self.weather_group].1[self.selected];
-                    self.queued = Some(Request::Action(Action::Weather(
-                        pengvin_kit::WEATHERS[index],
-                    )));
-                }
-                Page::SavedLocations => {
-                    self.queued = Some(match self.selected.checked_sub(1) {
-                        Some(index) => {
-                            Request::Action(Action::Travel(self.saved_locations[index].pos))
-                        }
-                        None => Request::SaveLocation,
-                    });
-                }
-                Page::Favourites => {
-                    if let Some(favorite) = self.favorites.get(self.selected).copied()
-                        && let Some((_, item)) = favorite
-                            .page
-                            .rows()
-                            .iter()
-                            .find(|(label, _)| *label == favorite.label)
-                            .copied()
-                    {
-                        self.activate_item(item);
-                    }
-                }
-                Page::Physique => {
-                    self.queued = Some(Request::Action(Action::ApplyPhysique(self.selected)))
-                }
-                Page::WeaponLocker => {
-                    if let Some(weapon) = self.owned_weapons.get(self.selected) {
-                        self.queued = Some(Request::Action(Action::EquipWeapon(weapon.hash)));
-                    }
-                }
-                Page::WeaponGrant => {
-                    if let Some(weapon) = self.weapons.get(self.selected) {
-                        self.queued = Some(Request::Action(Action::GrantWeapon(weapon.hash)));
-                    }
-                }
-                Page::AttachmentsAdd => {
-                    if let Some(component) = self.attachments.get(self.selected) {
-                        self.queued = Some(Request::Action(Action::SetAttachment(
-                            component.hash,
-                            false,
-                        )));
-                    }
-                }
-                Page::AttachmentsRemove => {
-                    if let Some(component) = self.attachments.get(self.selected) {
-                        self.queued =
-                            Some(Request::Action(Action::SetAttachment(component.hash, true)));
-                    }
-                }
-                Page::Loadouts => {
-                    self.queued = Some(match self.selected.checked_sub(1) {
-                        Some(index) => Request::Action(Action::ApplyLoadout(index)),
-                        None => {
-                            self.prompt = Some(Prompt {
-                                kind: PromptKind::LoadoutName,
-                                buffer: String::new(),
-                            });
-                            return;
-                        }
-                    });
-                }
-                Page::LoadoutDelete => {
-                    if self.selected < self.loadouts.len() {
-                        self.queued = Some(Request::Action(Action::DeleteLoadout(self.selected)));
-                    }
-                }
-                Page::OfficialPhysique => {
-                    self.queued = Some(Request::Action(Action::ApplyOfficialPhysique(
-                        self.selected,
-                    )))
-                }
-                Page::DeleteLocation => {
-                    if self.selected < self.saved_locations.len() {
-                        self.queued = Some(Request::DeleteLocation(self.selected));
-                    }
-                }
-                Page::Scripts => {
-                    self.queued = Some(match self.selected.checked_sub(1) {
-                        Some(index) => Request::RunScript(index),
-                        None => Request::StopScript,
-                    });
-                }
-                page => {
-                    let item = page.rows()[self.selected].1;
+            }
+            Page::WaypointPresets => {
+                let [x, y, z] = waypoints::PRESETS[index].1;
+                self.queued = Some(Request::Action(Action::PlaceWaypoint(Vec3::new(x, y, z))));
+            }
+            Page::LandmarkTeleport => {
+                let [x, y, z] = waypoints::PRESETS[index].1;
+                self.queued = Some(Request::Action(Action::Travel(Vec3::new(x, y, z))));
+            }
+            Page::SavedWaypoints => {
+                self.queued = Some(Request::Action(Action::PlaceWaypoint(
+                    self.saved_locations[index].pos,
+                )));
+            }
+            Page::WeatherGroup => {
+                let index = WEATHER_GROUPS[self.weather_group].1[index];
+                self.queued = Some(Request::Action(Action::Weather(
+                    pengvin_kit::WEATHERS[index],
+                )));
+            }
+            Page::SavedLocations => {
+                self.queued = Some(Request::Action(Action::Travel(self.saved_locations[index].pos)));
+            }
+            Page::Favourites => {
+                if let Some(favorite) = self.favorites.get(index).copied()
+                    && let Some((_, item)) = favorite
+                        .page
+                        .rows()
+                        .iter()
+                        .find(|(label, _)| *label == favorite.label)
+                        .copied()
+                {
                     self.activate_item(item);
                 }
-            },
+            }
+            Page::Physique => {
+                self.queued = Some(Request::Action(Action::ApplyPhysique(index)));
+            }
+            Page::WeaponLocker => {
+                if let Some(weapon) = self.owned_weapons.get(index) {
+                    self.queued = Some(Request::Action(Action::EquipWeapon(weapon.hash)));
+                }
+            }
+            Page::WeaponGrant => {
+                if let Some(weapon) = self.weapons.get(index) {
+                    self.queued = Some(Request::Action(Action::GrantWeapon(weapon.hash)));
+                }
+            }
+            Page::AttachmentsAdd | Page::AttachmentsRemove => {
+                if let Some(component) = self.attachments.get(index) {
+                    self.queued = Some(Request::Action(Action::SetAttachment(
+                        component.hash,
+                        self.page == Page::AttachmentsRemove,
+                    )));
+                }
+            }
+            Page::Loadouts => self.queued = Some(Request::Action(Action::ApplyLoadout(index))),
+            Page::LoadoutDelete if index < self.loadouts.len() => {
+                self.queued = Some(Request::Action(Action::DeleteLoadout(index)));
+            }
+            Page::OfficialPhysique => {
+                self.queued = Some(Request::Action(Action::ApplyOfficialPhysique(index)));
+            }
+            Page::DeleteLocation if index < self.saved_locations.len() => {
+                self.queued = Some(Request::DeleteLocation(index));
+            }
+            Page::Scripts => self.queued = Some(Request::RunScript(index)),
             _ => {}
         }
     }
@@ -1270,7 +1301,7 @@ impl Menu {
     fn activate_item(&mut self, item: Item) {
         match item {
             Item::Page(page) => self.visit(page),
-            Item::SaveWaypoint => self.queued = Some(Request::SaveWaypoint),
+            Item::Request(request) => self.queued = Some(request),
             Item::Action(action) => self.queued = Some(Request::Action(action)),
             Item::Prompt(kind) => {
                 self.prompt = Some(Prompt {
@@ -1458,6 +1489,12 @@ impl Menyoo {
         } else if menu.prompt.is_some() {
             self.host.input_ext().set_want_text(true);
         }
+    }
+
+    fn replace_list<T>(&self, list: Vec<T>, field: impl FnOnce(&mut Menu) -> &mut Vec<T>) {
+        let mut menu = self.menu.lock().unwrap();
+        *field(&mut menu) = list;
+        menu.clamp_selection(&self.catalog, self.scripts.len());
     }
 
     fn toggle_favorite(&self) {
@@ -1651,7 +1688,7 @@ impl NativeMod for Menyoo {
     }
 
     fn tick(&self, _frame: u32, dt: f64, player_ready: bool) {
-        let (request, open_page, seat) = {
+        let (request, open_page, page_changed, seat) = {
             let mut menu = self.menu.lock().unwrap();
             if menu.open {
                 let input = self.host.input();
@@ -1674,9 +1711,13 @@ impl NativeMod for Menyoo {
                 menu.pending = Some(now);
                 menu.status = "Waiting for PengVIn to spawn the vehicle...".into();
             }
+            let open_page = menu.open.then_some(menu.page);
+            let page_changed = !matches!(request, Some(Request::DeleteLocation(_)))
+                && std::mem::replace(&mut menu.observed_page, open_page) != open_page;
             (
                 request,
-                menu.open.then_some(menu.page),
+                open_page,
+                page_changed,
                 if std::mem::take(&mut menu.seat_ready) {
                     menu.seat.take()
                 } else {
@@ -2027,32 +2068,26 @@ impl NativeMod for Menyoo {
             menu.clock_frozen = frozen;
             menu.bullet_time = trainer.bullet_time();
         }
-        let page_changed = {
-            let mut menu = self.menu.lock().unwrap();
-            let changed = menu.observed_page != open_page;
-            menu.observed_page = open_page;
-            changed
-        };
-        if page_changed {
-            match open_page {
-                Some(Page::WeaponLocker) => {
+        if page_changed && let Some(page) = open_page {
+            match page {
+                Page::WeaponLocker => {
                     let owned = player
                         .and_then(|player| weapon_ops::owned(self.host, player).ok())
                         .unwrap_or_default();
-                    self.menu.lock().unwrap().owned_weapons = owned;
+                    self.replace_list(owned, |menu| &mut menu.owned_weapons);
                 }
-                Some(Page::WeaponGrant) => {
+                Page::WeaponGrant => {
                     let weapons = weapon_ops::catalog(self.host).unwrap_or_default();
-                    self.menu.lock().unwrap().weapons = weapons;
+                    self.replace_list(weapons, |menu| &mut menu.weapons);
                 }
-                Some(Page::AttachmentsAdd | Page::AttachmentsRemove) => {
+                Page::AttachmentsAdd | Page::AttachmentsRemove => {
                     let attachments = weapon_ops::attachments(self.host).unwrap_or_default();
-                    self.menu.lock().unwrap().attachments = attachments;
+                    self.replace_list(attachments, |menu| &mut menu.attachments);
                 }
-                Some(Page::Loadouts | Page::LoadoutDelete) => {
+                Page::Loadouts | Page::LoadoutDelete => {
                     let dir = Path::new(self.host.data_dir()).join("Weapons");
                     let names = weapon_ops::list_loadouts(&dir).unwrap_or_default();
-                    self.menu.lock().unwrap().loadouts = names;
+                    self.replace_list(names, |menu| &mut menu.loadouts);
                 }
                 _ => {}
             }
@@ -2081,6 +2116,13 @@ impl NativeMod for Menyoo {
                 VK_RETURN if repeats == 0 => menu.submit_prompt(self.host, &self.catalog),
                 VK_ESCAPE if repeats == 0 => menu.cancel_prompt(self.host),
                 _ => {}
+            }
+            return true;
+        }
+        if menu.open && vk == VK_F && modifiers == MOD_CTRL {
+            if down && repeats == 0 {
+                menu.activate_item(Item::Prompt(PromptKind::MenuSearch));
+                self.host.input_ext().set_want_text(true);
             }
             return true;
         }
@@ -2321,6 +2363,7 @@ impl NativeMod for Menyoo {
         }
 
         for (row, index) in (first..end).enumerate() {
+            let search_hit = (menu.page == Page::Search).then(|| menu.menu_matches[index]);
             let cash_label = if menu.page == Page::Cash {
                 let amount = format_money(menu.selected_cash_amount());
                 Some(match index {
@@ -2342,9 +2385,14 @@ impl NativeMod for Menyoo {
             } else {
                 None
             };
-            let label = if let Some(label) = cash_label.as_deref() {
+            let label = if let Some(hit) = search_hit {
+                hit.page.rows()[hit.row].0
+            } else if let Some(label) = cash_label.as_deref() {
+                label
+            } else if let Some(&(label, _)) = options.get(index) {
                 label
             } else {
+                let index = index - options.len();
                 match menu.page {
                     Page::SpawnerSearch => menu
                         .vehicle_matches
@@ -2357,10 +2405,10 @@ impl NativeMod for Menyoo {
                         .and_then(|list| list.entry_index(index))
                         .map(|entry| self.catalog.entries[entry].label.as_ref())
                         .unwrap_or(""),
-                    Page::Scripts if index == 0 => "Stop Running Script",
-                    Page::Scripts => self.scripts[index - 1].name.as_str(),
-                    Page::SavedLocations if index == 0 => "Save This Location",
-                    Page::SavedLocations => menu.saved_locations[index - 1].name.as_str(),
+                    Page::Scripts => self.scripts[index].name.as_str(),
+                    Page::SavedLocations | Page::SavedWaypoints => {
+                        menu.saved_locations[index].name.as_str()
+                    }
                     Page::DeleteLocation => menu
                         .saved_locations
                         .get(index)
@@ -2381,17 +2429,11 @@ impl NativeMod for Menyoo {
                         .map_or("No components available", |component| {
                             component.name.as_str()
                         }),
-                    Page::Loadouts if index == 0 => "Save Current Loadout...",
-                    Page::Loadouts => menu
-                        .loadouts
-                        .get(index - 1)
-                        .map_or("No saved loadouts", String::as_str),
+                    Page::Loadouts => &menu.loadouts[index],
                     Page::LoadoutDelete => menu
                         .loadouts
                         .get(index)
                         .map_or("No saved loadouts", String::as_str),
-                    Page::SavedWaypoints if index == 0 => "Save Active Map Pin",
-                    Page::SavedWaypoints => menu.saved_locations[index - 1].name.as_str(),
                     Page::WaypointPresets | Page::LandmarkTeleport => waypoints::PRESETS[index].0,
                     Page::Favourites if menu.favorites.is_empty() => {
                         "No favorites yet - press Tab on a menu option"
@@ -2400,7 +2442,7 @@ impl NativeMod for Menyoo {
                     Page::WeatherGroup => {
                         pengvin_kit::WEATHERS[WEATHER_GROUPS[menu.weather_group].1[index]]
                     }
-                    _ => options[index].0,
+                    _ => unreachable!("non-list page with an index past its fixed rows"),
                 }
             };
             let top = y + header_h + 6.0 * scale + row as f32 * row_h;
@@ -2423,15 +2465,19 @@ impl NativeMod for Menyoo {
                     1.5 * scale,
                 );
             }
-            let color = text_main;
-            text(
-                left + if selected { 5.0 * scale } else { 0.0 },
-                top + 6.0 * scale,
-                label,
-                0.95,
-                color,
-                0,
-            );
+            let label_x = left + if selected { 5.0 * scale } else { 0.0 };
+            if let Some(hit) = search_hit {
+                let context = hit.page.title();
+                let right = x + width - 18.0 * scale;
+                let label_width = right - label_x - screen.measure(context, 0.72 * scale).0
+                    - 12.0 * scale;
+                text(right, top + 7.0 * scale, context, 0.72, text_muted, 2);
+                screen.push_clip(label_x, top, label_width.max(0.0), row_h);
+            }
+            text(label_x, top + 6.0 * scale, label, 0.95, text_main, 0);
+            if search_hit.is_some() {
+                screen.pop_clip();
+            }
             let right_arrow = matches!(
                 options.get(index),
                 Some((_, Item::Page(_) | Item::SpawnerFilter(_)))
@@ -2486,15 +2532,25 @@ impl NativeMod for Menyoo {
                 );
             }
         }
-        let status = menu
+        let prompt_status = menu
             .prompt
             .as_ref()
-            .map(|prompt| format!("{}: {}_", prompt.kind.label(), prompt.buffer))
-            .unwrap_or_else(|| menu.status.clone());
+            .map(|prompt| format!("{}: {}_", prompt.kind.label(), prompt.buffer));
+        let status = prompt_status.as_deref().unwrap_or_else(|| {
+            if menu.page == Page::Search && menu.status.is_empty() {
+                if count == 0 {
+                    "No matching menu options"
+                } else {
+                    "Select a result to jump to its menu option"
+                }
+            } else {
+                &menu.status
+            }
+        });
         text(
             left,
             footer_y + 10.0 * scale,
-            &status,
+            status,
             0.78,
             [0.94, 0.96, 1.0, 1.0],
             0,
@@ -2504,6 +2560,8 @@ impl NativeMod for Menyoo {
             footer_y + 35.0 * scale,
             if menu.prompt.is_some() {
                 "Enter/A: Apply  Back: Erase  Esc/B: Cancel"
+            } else if menu.page == Page::Search {
+                "Enter/A: Go to option  Ctrl+F: New search  Back/B: Back"
             } else {
                 "Enter: Select  L/R: Change  Tab: Pin  Back: Back  Esc: Close"
             },
@@ -2621,7 +2679,7 @@ fn pinnable_item(item: Item) -> bool {
         item,
         Item::Page(_)
             | Item::Action(_)
-            | Item::SaveWaypoint
+            | Item::Request(Request::SaveWaypoint)
             | Item::ApplySelector(_)
             | Item::KarmaAction(_)
             | Item::CashAction(_)
@@ -5619,6 +5677,162 @@ mod tests {
         let draw = title.draw();
         assert!(draw.texts().contains(&"Set License Plate..."));
         assert!(!draw.texts().contains(&"License plate (6 characters): _"));
+    }
+
+    #[test]
+    fn menu_search_matches_terms_and_jumps_without_running_the_action() {
+        let title = Title::start::<Menyoo>();
+        title.world().player.wanted_level = 3;
+        assert!(!title.press_with(VK_F, MOD_CTRL));
+        title.press(VK_F7);
+        assert!(title.press_with(VK_F, MOD_CTRL));
+        title.type_text("  wAnTeD   Player clear  ");
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Search Results"));
+        assert!(draw.texts().contains(&"Clear Wanted Level"));
+        assert!(draw.texts().contains(&"Player"));
+        assert!(!draw.texts().contains(&"Toggle Never Wanted"));
+
+        title.press(VK_RETURN);
+        assert!(!title.draw().texts().contains(&"Search Results"));
+        assert_eq!(title.world().player.wanted_level, 3);
+        title.press(VK_RETURN);
+        assert_eq!(title.world().player.wanted_level, 0);
+    }
+
+    #[test]
+    fn menu_search_empty_results_and_cancel_preserve_the_source_selection() {
+        let title = Title::start::<Menyoo>();
+        title.press(VK_F7);
+        for _ in 0..4 {
+            title.press_pad(PAD_DPAD_DOWN);
+        }
+        title.press_pad(PAD_A);
+        title.type_text("   ");
+        title.press_pad(PAD_A);
+        assert!(title.draw().texts().contains(&"Main Menu"));
+
+        title.press_pad(PAD_A);
+        title.type_text("zzz nil");
+        title.press_pad(PAD_A);
+        assert!(title.draw().texts().contains(&"No matching menu options"));
+        title.press_pad(PAD_A);
+        assert!(title.draw().texts().contains(&"No matching menu options"));
+
+        assert!(title.press_with(VK_F, MOD_CTRL));
+        title.type_text("repair");
+        title.press_pad(PAD_B);
+        assert!(title.draw().texts().contains(&"No matching menu options"));
+
+        assert!(title.press_with(VK_F, MOD_CTRL));
+        title.type_text("repair");
+        title.press_pad(PAD_A);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Repair + Clean Vehicle"));
+        assert!(!draw.texts().contains(&"No matching menu options"));
+        title.press_pad(PAD_B);
+        title.press_pad(PAD_A);
+        assert!(title.draw().texts().contains(&"Search menu options: _"));
+    }
+
+    fn search_menu(title: &Title, query: &str) {
+        assert!(title.press_with(VK_F, MOD_CTRL));
+        title.type_text(query);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Search Results"));
+    }
+
+    #[test]
+    fn menu_search_jumps_to_fixed_commands_on_list_pages() {
+        let title = Title::start::<MenyooWithMacro>();
+        title.press(VK_F7);
+
+        search_menu(&title, "save current loadout");
+        assert!(title.draw().texts().contains(&"Save Current Loadout..."));
+        title.press(VK_RETURN);
+        title.press(VK_RETURN);
+        assert!(
+            title.draw().texts().contains(
+                &"Loadout name (letters, digits, spaces, - and _): _"
+            )
+        );
+        title.press(VK_ESCAPE);
+
+        search_menu(&title, "save this location");
+        assert!(title.draw().texts().contains(&"Save This Location"));
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Old Pier"));
+        title.world().player.position = [10.0, 20.0, 30.0];
+        title.press(VK_RETURN);
+        let saved = locations::load(&title.data_dir().join("Favourites.ini")).unwrap();
+        assert!(saved.iter().any(|location| location.pos == Vec3::new(10.0, 20.0, 30.0)));
+
+        search_menu(&title, "stop running script");
+        assert!(title.draw().texts().contains(&"Stop Running Script"));
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Evening"));
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"No script running"));
+    }
+
+    #[test]
+    fn menu_search_back_preserves_the_selected_landmark() {
+        let title = Title::start::<Menyoo>();
+        title.press(VK_F7);
+        search_menu(&title, "teleport to landmark");
+        title.press(VK_RETURN);
+        title.press(VK_RETURN);
+        title.press(VK_NEXT);
+        let selected = format!("{} / {}", ROWS + 1, waypoints::PRESETS.len());
+        assert!(title.draw().texts().contains(&selected.as_str()));
+
+        search_menu(&title, "repair");
+        title.press(VK_BACK);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&waypoints::PRESETS[ROWS].0));
+        assert!(draw.texts().contains(&selected.as_str()));
+    }
+
+    #[test]
+    fn menu_search_back_clamps_selection_when_loadouts_disappear() {
+        let title = Title::start::<Menyoo>();
+        let dir = title.data_dir().join("Weapons/Loadouts");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("First.json"), "{}").unwrap();
+        let second = dir.join("Second.json");
+        fs::write(&second, "{}").unwrap();
+
+        title.press(VK_F7);
+        search_menu(&title, "save current loadout");
+        title.press(VK_RETURN);
+        title.press(VK_UP);
+        assert!(title.draw().texts().contains(&"3 / 3"));
+        search_menu(&title, "repair");
+        fs::remove_file(second).unwrap();
+        title.press(VK_BACK);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"2 / 2"));
+        assert!(draw.texts().contains(&"First"));
+        assert!(!draw.texts().contains(&"Second"));
+    }
+
+    #[test]
+    fn menu_search_shows_action_feedback_over_the_default_instructions() {
+        let title = Title::start::<Menyoo>();
+        title.world().waypoint = None;
+        title.press(VK_F7);
+        search_menu(&title, "repair");
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Select a result to jump to its menu option")
+        );
+        title.press(VK_F6);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Search Results"));
+        assert!(draw.texts().contains(&"Set a waypoint first"));
     }
 
     #[test]
