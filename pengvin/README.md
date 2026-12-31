@@ -1,6 +1,6 @@
 # Menyoo for PengVIn
 
-Native story-mode trainer for the title's 1.0.2.1 build, using the PengVIn 1.9 mod ABI. No DXGI proxy or Windows runner is needed. The original Windows Menyoo DX12 remains in the parent tree, under its MIT license.
+Native story-mode trainer for the title's 1.0.2.1 build, using the PengVIn 1.9 mod ABI. No DXGI proxy or Windows runner is needed. The original Windows Menyoo DX12 is by [joeplenty](https://github.com/joeplenty/menyoo-dx12) and remains in the parent tree under its [MIT license](../LICENSE).
 
 ## Build and install
 
@@ -14,18 +14,19 @@ Create `menyoo-pengvin/` inside the mods folder selected in the PengVIn launcher
 
 F7 or RB + D-Pad Down opens and closes the menu by default. Rebind **Toggle Menyoo** in PengVIn's mod hotkeys. Browse with Up/Down or the D-pad and select with Enter or A. Backspace and B go up one level. Page Up/Page Down and the shoulder buttons move through long lists. Escape closes the menu. In PengVIn's mod settings, choose a Modern or Classic header and whether movement passes through while Menyoo is open.
 
-- **Player:** Restore Health, Clear Wanted Level, God Mode and Never Wanted.
-- **Vehicle:** Spawn, repair, clean, start and stop the engine. To strip a tracker, get in the vehicle and select **Remove Tracker**. The menu checks the slot after requesting removal. For spawning, stand on foot and face clear ground. Leave other vehicle spawners idle until PengVIn replies; its result is shared and has no request ID.
+- **Player:** Restore Health, Clear Wanted Level, God Mode and Never Wanted. **Wipe Heat** clears pursuit and red-star records on title build 1.0.2.1. It briefly holds the wanted cap at zero and restores it. It also clears the player's bounty flag and blood, blocks crime reporting by nearby NPCs, and cleans and unlocks the occupied vehicle. It does not reset the global bounty table or vehicle ownership. **Clear Wanted Level** only clears active pursuit.
+- **Vehicle:** Spawn, repair, clean, start and stop the engine. On title 1.0.2.1, **Seat player in spawned vehicle** is on by default. Menyoo looks for one new matching vehicle near the spawn point, requests its driver seat, and checks and removes its tracker if fitted. If it cannot identify one vehicle, it leaves you on foot. Leave other spawners idle; PengVIn's result has no request ID. Use **Remove Tracker** while seated to remove a tracker manually.
 - **Weapons:** Refill the held weapon, toggle infinite ammo, or toggle no reload.
-- **Teleport:** Go to a waypoint, remember one spot for the session, or keep persistent spots under **Saved Locations**. Copy your Windows `Favourites.ini` into `<mods>/.pengvin/data/menyoo-pengvin/` before starting. New saves append to that file. Teleport requires being on foot and the destination ground to be loaded.
-- **World:** Set the time, hold a weather preset, or hand control of the weather back to the game.
-- **Camera:** Toggle a detached camera, then close the menu. Use WASD to move, Q/E to descend or rise, arrows to aim, and Shift for faster movement. Reopen Menyoo to switch back. The camera stays within 80 meters of where it was activated.
+- **Teleport:** Go to a waypoint, remember one spot for the session, or keep persistent spots under **Saved Locations**. Copy your Windows `Favourites.ini` into `<mods>/.pengvin/data/menyoo-pengvin/` before starting. New saves append to that file. Stand on foot and dry ground. Menyoo requests a scene load for distant destinations and leaves you at the origin if the destination doesn't load.
+- **World:** Set the time, pause or resume the clock with **Toggle Freeze Clock**, and use **All Weather Presets** or return weather control to the game.
+
+**Toggle Invisibility** changes the player model's visibility; it does not clear pursuit. **Flip Vehicle Upright** attempts upright placement on nearby ground, and **Toggle Door Locks** leaves special game-controlled lock modes alone. Both vehicle actions require you to be in the car.
 
 ## Menyoo vehicle files
 
 Copy Menyoo DX12 `menyooStuff/Vehicles/*.json` files into `<mods>/.pengvin/data/menyoo-pengvin/Vehicles/`. The mod reads them at title startup and lists them above the stock catalog. Invalid imports are logged in `<mods>/.pengvin/logs/menyoo-pengvin.log`.
 
-Imported entries spawn the stock road-vehicle model only. Paint, tuning, attachments and other saved properties do not transfer. Spawned vehicles can retain trackers; use **Remove Tracker** after getting in. The `disable_tracker` preset flag is not applied automatically. Boats, aircraft, trains and trailers are not in the menu.
+With **Seat player in spawned vehicle** enabled and a unique vehicle match, imports apply saved dirt, invincibility, and bulletproof tires. An explicit `disable_tracker: false` keeps the tracker; if the field is missing, the usual automatic removal applies. You can also toggle **Bulletproof Tires** on the car you're in. Paint, tuning, attachments and other saved properties do not transfer. Boats, aircraft, trains and trailers are not in the menu.
 
 ## Menyoo macros
 

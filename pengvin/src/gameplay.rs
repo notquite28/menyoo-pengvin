@@ -1,13 +1,16 @@
 use pengvin_kit::pengvin_mod::hooks::Natives;
 use pengvin_kit::prelude::*;
 
-use crate::camera::Camera;
+use crate::heat;
 use crate::native_actions::{self, TrackerCheck};
+use crate::pursuit::{Progress, PursuitWipe};
+use crate::travel;
 
 #[derive(Clone, Copy)]
 pub enum Action {
     Heal,
     ClearWanted,
+    WipeHeat,
     GodMode(Option<bool>),
     NeverWanted(Option<bool>),
     Repair,
@@ -15,10 +18,14 @@ pub enum Action {
     EngineOn,
     EngineOff,
     RemoveTracker,
+    BulletproofTires,
+    LockDoors,
+    FlipUpright,
+    Invisibility,
+    FreezeClock,
     RefillAmmo,
     InfiniteAmmo,
     NoReload,
-    ToggleFreecam,
     SetTime(u32, u32, u32),
     SetTimeScale(f32),
     Travel(Vec3),
@@ -29,6 +36,12 @@ pub enum Action {
     ReturnToLocation,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ActionSource {
+    Menu,
+    Macro,
+}
+
 #[derive(Default)]
 pub struct Trainer {
     god_mode: bool,
@@ -36,8 +49,9 @@ pub struct Trainer {
     never_wanted: bool,
     weather_held: bool,
     location: Option<(Vec3, f32)>,
-    tracker_check: Option<TrackerCheck>,
-    camera: Option<Camera>,
+    tracker_checks: Vec<TrackerCheck>,
+    travel: Option<(ActionSource, travel::Travel)>,
+    pursuit_wipe: Option<PursuitWipe>,
 }
 
 impl Trainer {
@@ -45,8 +59,9 @@ impl Trainer {
         self.god_mode
             || self.protected.is_some()
             || self.never_wanted
-            || self.tracker_check.is_some()
-            || self.camera.is_some()
+            || !self.tracker_checks.is_empty()
+            || self.travel.is_some()
+            || self.pursuit_wipe.is_some()
     }
 
     fn protect(&mut self, next: Option<Entity>) {
@@ -73,22 +88,94 @@ impl Trainer {
     }
 
     pub fn confirm_tracker(&mut self, natives: Natives, dt: f64) -> Option<&'static str> {
-        let result = self.tracker_check.as_mut()?.result(natives, dt)?;
-        self.tracker_check = None;
+        let mut latest = None;
+        self.tracker_checks.retain_mut(|check| {
+            if let Some(result) = check.result(natives, dt) {
+                latest = Some(result);
+                false
+            } else {
+                true
+            }
+        });
+        latest
+    }
+
+    pub fn spawned_tracker(&mut self, natives: Natives, vehicle: [u64; 2]) -> &'static str {
+        match TrackerCheck::start_for(natives, vehicle) {
+            Ok(Some(check)) => {
+                self.tracker_checks.push(check);
+                "Driver seat requested; checking tracker removal"
+            }
+            Ok(None) => "Driver seat requested; no tracker fitted",
+            Err(why) => why,
+        }
+    }
+
+    pub fn player_toggles(&self) -> [Option<bool>; 2] {
+        [Some(self.god_mode), Some(self.never_wanted)]
+    }
+
+    pub fn travel_active(&self) -> bool {
+        self.travel.is_some()
+    }
+
+    pub fn poll_travel(
+        &mut self,
+        natives: Natives,
+        game: Game,
+        player: Option<Player>,
+        dt: f64,
+    ) -> Option<(ActionSource, Result<&'static str, &'static str>)> {
+        let (source, travel) = self.travel.as_mut()?;
+        let result = (*source, travel.poll(natives, game, player, dt)?);
+        self.travel = None;
         Some(result)
     }
 
-    pub fn update_camera(&mut self, host: Host, ready: bool, menu_open: bool, dt: f64) {
-        if !ready {
-            if let Some(camera) = self.camera.take() {
-                camera.stop(host.natives());
-            }
-        } else if !menu_open
-            && let Some(camera) = self.camera.as_mut()
-            && camera.rendering(host.natives())
+    pub fn cancel_macro_travel(&mut self, natives: Natives) {
+        if matches!(self.travel, Some((ActionSource::Macro, _)))
+            && let Some((_, travel)) = self.travel.take()
         {
-            camera.controls(host, dt);
+            travel.stop(natives);
         }
+    }
+
+    pub fn poll_wipe(
+        &mut self,
+        host: Host,
+        player: Option<Player>,
+        dt: f64,
+    ) -> Option<&'static str> {
+        let wipe = self.pursuit_wipe.as_mut()?;
+        let natives = host.natives();
+        let result = match wipe.poll(natives, player, dt) {
+            Progress::Pending => return None,
+            Progress::WipeHeat => {
+                let player = player.expect("holding a live player");
+                let result = heat::wipe(host, player);
+                if result.is_ok() {
+                    heat::clean_crime_traces(host, player);
+                }
+                wipe.finish_hold(natives, result.is_ok());
+                return result.err();
+            }
+            Progress::Finished { traces_cleaned } => {
+                let player = player.expect("finished with a live player");
+                match heat::wipe(host, player) {
+                    Ok(_) => {
+                        if !traces_cleaned {
+                            heat::clean_crime_traces(host, player);
+                        }
+                        "Pursuit and player heat cleared"
+                    }
+                    Err(why) => why,
+                }
+            }
+            Progress::Reacquired => "Police reacquired you; break line of sight and retry",
+            Progress::Cancelled => "Heat wipe cancelled when the player changed",
+        };
+        self.pursuit_wipe = None;
+        Some(result)
     }
 
     pub fn run(
@@ -97,6 +184,7 @@ impl Trainer {
         game: Game,
         player: Player,
         action: Action,
+        source: ActionSource,
     ) -> Result<&'static str, &'static str> {
         use Action::*;
         let natives = host.natives();
@@ -107,7 +195,21 @@ impl Trainer {
             }
             ClearWanted => {
                 player.clear_wanted_level();
-                "Wanted level cleared"
+                "Wanted stars cleared; Wipe Heat clears pursuit and heat together"
+            }
+            WipeHeat => {
+                heat::require_supported_title(host)?;
+                if self.pursuit_wipe.is_some() {
+                    return Err("A heat wipe is already running");
+                }
+                let wanted = player.wanted_level().ok_or("Wanted level unavailable")?;
+                if wanted == 0 {
+                    let status = heat::wipe(host, player)?;
+                    heat::clean_crime_traces(host, player);
+                    return Ok(status);
+                }
+                self.pursuit_wipe = Some(PursuitWipe::begin(natives, player)?);
+                "Clearing pursuit and heat..."
             }
             GodMode(enabled) => {
                 self.god_mode = enabled.unwrap_or(!self.god_mode);
@@ -148,13 +250,70 @@ impl Trainer {
                     _ => unreachable!(),
                 }
             }
+            LockDoors => {
+                let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
+                let locked = !native_actions::doors_locked(natives, vehicle)
+                    .ok_or("Door lock state unavailable or controlled by the game")?;
+                if !native_actions::set_doors_locked(natives, vehicle, locked) {
+                    return Err("Game refused to change the door locks");
+                }
+                if locked {
+                    "Vehicle doors locked"
+                } else {
+                    "Vehicle doors unlocked"
+                }
+            }
+            FlipUpright => {
+                let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
+                if !native_actions::upright(natives, vehicle) {
+                    return Err("Could not place the vehicle upright; try on clear ground");
+                }
+                "Vehicle placed upright"
+            }
+            Invisibility => {
+                let invisible = !native_actions::invisible(natives, player)
+                    .ok_or("Player visibility unavailable")?;
+                if !native_actions::set_invisible(natives, player, invisible) {
+                    return Err("Game refused to change player visibility");
+                }
+                if invisible {
+                    "Player hidden"
+                } else {
+                    "Player visible"
+                }
+            }
+            FreezeClock => {
+                let paused = !native_actions::clock_paused(natives)
+                    .ok_or("Clock pause state unavailable")?;
+                if !native_actions::pause_clock(natives, paused) {
+                    return Err("Game refused to change the clock");
+                }
+                if paused {
+                    "Clock frozen"
+                } else {
+                    "Clock resumed"
+                }
+            }
+            BulletproofTires => {
+                let vehicle = player.vehicle().ok_or("Get in a vehicle first")?;
+                let enabled = !crate::preset::bulletproof_tires(natives, vehicle.cells())
+                    .ok_or("Could not read the vehicle's tire state")?;
+                if !crate::preset::set_tires(natives, vehicle.cells(), enabled) {
+                    return Err("Game refused to change tire protection");
+                }
+                if enabled {
+                    "Bulletproof tires on"
+                } else {
+                    "Bulletproof tires off"
+                }
+            }
             RemoveTracker => {
                 let vehicle = player.vehicle().ok_or("Get in the tracked vehicle first")?;
-                if self.tracker_check.is_some() {
+                if !self.tracker_checks.is_empty() {
                     return Err("Wait for the tracker check to finish");
                 }
-                self.tracker_check = TrackerCheck::start(natives, vehicle)?;
-                if self.tracker_check.is_some() {
+                if let Some(check) = TrackerCheck::start(natives, vehicle)? {
+                    self.tracker_checks.push(check);
                     "Tracker removal requested; checking"
                 } else {
                     "No tracker fitted"
@@ -163,15 +322,6 @@ impl Trainer {
             RefillAmmo => return native_actions::refill(natives, player),
             InfiniteAmmo | NoReload => {
                 return native_actions::toggle_ammo(natives, player, matches!(action, NoReload));
-            }
-            ToggleFreecam => {
-                if let Some(camera) = self.camera.take() {
-                    camera.stop(natives);
-                    "Gameplay camera restored"
-                } else {
-                    self.camera = Some(Camera::start(host)?);
-                    "Close menu: WASD, Q/E, arrows, Shift"
-                }
             }
             SetTime(hour, minute, second) => {
                 game.set_clock(hour, minute, second);
@@ -221,15 +371,16 @@ impl Trainer {
                         (at, Some(heading))
                     }
                 };
-                // Do not guess a height or move into an area without collision.
-                let z = game
-                    .ground_below(Vec3::new(at.x, at.y, at.z + 120.0))
-                    .ok_or("Destination ground is not loaded")?;
-                player.set_position(Vec3::new(at.x, at.y, z + 0.5));
-                if let Some(heading) = heading {
-                    player.set_heading(heading);
+                if self.travel.is_some() {
+                    return Err("Wait for the current teleport to finish");
                 }
-                "Teleported"
+                self.travel = travel::Travel::begin(natives, game, player, at, heading)?
+                    .map(|travel| (source, travel));
+                if self.travel.is_some() {
+                    "Loading distant destination..."
+                } else {
+                    "Teleported"
+                }
             }
         };
         Ok(note)

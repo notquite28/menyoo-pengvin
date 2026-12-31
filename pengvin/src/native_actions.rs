@@ -1,20 +1,113 @@
 use pengvin_kit::pengvin_mod::hooks::Natives;
 use pengvin_kit::prelude::{Player, Vehicle};
 
+pub fn invisible(natives: Natives, player: Player) -> Option<bool> {
+    // SAFETY: IS_ENTITY_VISIBLE takes the live player's two reference cells.
+    unsafe { natives.call::<1>(0x805B_FB35_0036_9134, &player.cells()) }
+        .map(|[visible]| visible as u8 == 0)
+}
+
+pub fn set_invisible(natives: Natives, player: Player, enabled: bool) -> bool {
+    let [a, b] = player.cells();
+    // SAFETY: SET_ENTITY_VISIBLE takes the player's two reference cells and visibility.
+    unsafe { natives.call_void(0x37B2_7ED0_E86B_4B03, &[a, b, (!enabled).into()]) }
+}
+
+pub fn doors_locked(natives: Natives, vehicle: Vehicle) -> Option<bool> {
+    // SAFETY: GET_VEHICLE_DOOR_LOCK_STATUS takes only the two vehicle reference cells.
+    let [state] = unsafe { natives.call::<1>(0xB0DB_962C_3798_02EB, &vehicle.cells()) }?;
+    // Do not overwrite special lock modes (e.g. mission and partially locked).
+    match state as u32 {
+        0 | 1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn set_doors_locked(natives: Natives, vehicle: Vehicle, locked: bool) -> bool {
+    let [a, b] = vehicle.cells();
+    // SAFETY: SET_VEHICLE_DOORS_LOCKED takes the live vehicle and a documented lock state (1 or 2).
+    unsafe { natives.call_void(0xF8A2_AA26_6908_7595, &[a, b, if locked { 2 } else { 1 }]) }
+}
+
+pub fn upright(natives: Natives, vehicle: Vehicle) -> bool {
+    let [a, b] = vehicle.cells();
+    // SAFETY: verified 1.0.2.1 signature: vehicle, ground-align BOOL, mode i32, trailing BOOL.
+    unsafe { natives.call::<1>(0xFE1F_80AD_8D9C_CCDA, &[a, b, 1, 0, 0]) }
+        .is_some_and(|[placed]| placed as u8 != 0)
+}
+
+pub fn clock_paused(natives: Natives) -> Option<bool> {
+    // SAFETY: _IS_CLOCK_PAUSED takes no arguments and returns a BOOL.
+    unsafe { natives.call::<1>(0xE140_157F_368C_1995, &[]) }.map(|[paused]| paused as u8 != 0)
+}
+
+pub fn pause_clock(natives: Natives, paused: bool) -> bool {
+    // SAFETY: PAUSE_CLOCK requires a script thread and one BOOL.
+    natives.on_script_thread()
+        && unsafe { natives.call_void(0x6D40_C881_B2E5_A6F3, &[paused.into()]) }
+}
+
 // GTA VI 1.0.2.1. The SDK's vise_game.hpp verifies the ammo calls.
 const REFILL_AMMO: u64 = 0x543F_AA0B_F5D5_4848;
+const AMMO_TYPE: u64 = 0xCD94_608B_8015_2C74;
+const MAX_AMMO: u64 = 0x85DF_36CC_23E9_EDD3;
+const SET_AMMO_TYPE: u64 = 0xEE18_9281_A02E_1E0F;
 const GET_INFINITE_AMMO: u64 = 0xBA8D_5AFA_8221_D032;
 const SET_INFINITE_AMMO: u64 = 0xB974_9640_0434_A90C;
 const GET_INFINITE_CLIP: u64 = 0xA4B3_40BD_B025_5DE6;
 const SET_INFINITE_CLIP: u64 = 0x4943_58BE_0455_E1F9;
 
 pub fn refill(natives: Natives, player: Player) -> Result<&'static str, &'static str> {
-    // SAFETY: script-thread caller, two cells for the live ped, and one BOOL result.
-    match unsafe { natives.call::<1>(REFILL_AMMO, &player.cells()) } {
-        Some([result]) if result as u8 != 0 => Ok("Ammo refilled"),
-        Some(_) => Err("No ammo refilled for the current weapon"),
-        None => Err("Ammo refill native unavailable"),
+    let weapon = u64::from(
+        player
+            .weapon()
+            .filter(|&hash| hash != 0)
+            .ok_or("Equip a weapon first")?,
+    );
+    let [a, b] = player.cells();
+    // SAFETY: live ped plus a weapon hash, called synchronously on the script thread.
+    let [ammo_type] = unsafe { natives.call::<1>(AMMO_TYPE, &[a, b, weapon]) }
+        .filter(|[ammo]| *ammo as u32 != 0)
+        .ok_or("Current weapon has no known ammo type")?;
+    let mut cap = 0u64;
+    // SAFETY: the native takes a writable int pointer BEFORE the weapon hash. cap lives
+    // across the synchronous call and is aligned for the native argument.
+    let max_ok = unsafe { natives.call::<1>(MAX_AMMO, &[a, b, (&raw mut cap) as u64, weapon]) }
+        .is_some_and(|[result]| result as u8 != 0);
+    let cap = cap as i32;
+    if !max_ok || cap <= 0 {
+        return Err("Could not read the current weapon's ammo capacity");
     }
+    // SAFETY: live ped, 32-bit ammo type and count, and the documented trailing zero.
+    if !unsafe {
+        natives.call_void(
+            SET_AMMO_TYPE,
+            &[a, b, u64::from(ammo_type as u32), cap as u64, 0],
+        )
+    } {
+        return Err("Game refused the ammo reserve update");
+    }
+    // SAFETY: the clip refill takes only the two cells of the live ped and returns a BOOL.
+    Ok(
+        if unsafe { natives.call::<1>(REFILL_AMMO, &[a, b]) }
+            .is_some_and(|[value]| value as u8 != 0)
+        {
+            "Ammo refilled"
+        } else {
+            "Reserve refill requested; reload if the magazine is empty"
+        },
+    )
+}
+
+pub fn ammo_enabled(natives: Natives, player: Player, clip: bool) -> Option<bool> {
+    let get = if clip {
+        GET_INFINITE_CLIP
+    } else {
+        GET_INFINITE_AMMO
+    };
+    // SAFETY: script-thread caller, two cells for the live ped and a BOOL result.
+    unsafe { natives.call::<1>(get, &player.cells()) }.map(|[current]| current as u8 != 0)
 }
 
 pub fn toggle_ammo(
@@ -22,15 +115,13 @@ pub fn toggle_ammo(
     player: Player,
     clip: bool,
 ) -> Result<&'static str, &'static str> {
-    let (get, set) = if clip {
-        (GET_INFINITE_CLIP, SET_INFINITE_CLIP)
+    let set = if clip {
+        SET_INFINITE_CLIP
     } else {
-        (GET_INFINITE_AMMO, SET_INFINITE_AMMO)
+        SET_INFINITE_AMMO
     };
     let [a, b] = player.cells();
-    // SAFETY: script-thread caller, two cells for the live ped and a BOOL result.
-    let [current] = unsafe { natives.call::<1>(get, &[a, b]) }.ok_or("Ammo state unavailable")?;
-    let enabled = current as u8 == 0;
+    let enabled = !ammo_enabled(natives, player, clip).ok_or("Ammo state unavailable")?;
     // SAFETY: the same ped cells followed by the BOOL to write.
     if !unsafe { natives.call_void(set, &[a, b, u64::from(enabled)]) } {
         return Err("Ammo setting unavailable");
@@ -55,8 +146,7 @@ const TRACKERS: [u64; 5] = [
     0x2147_F71C,
 ];
 
-fn tracker(natives: Natives, vehicle: Vehicle) -> Result<Option<u64>, &'static str> {
-    let [a, b] = vehicle.cells();
+fn tracker(natives: Natives, [a, b]: [u64; 2]) -> Result<Option<u64>, &'static str> {
     // SAFETY: script-thread caller, two cells for the live vehicle followed by the slot hash.
     let [item] = unsafe { natives.call::<1>(READ_PART, &[a, b, TRACKER_SLOT]) }
         .ok_or("Tracker slot unavailable")?;
@@ -69,16 +159,20 @@ fn tracker(natives: Natives, vehicle: Vehicle) -> Result<Option<u64>, &'static s
 }
 
 pub struct TrackerCheck {
-    vehicle: Vehicle,
+    vehicle: [u64; 2],
     remaining: f64,
 }
 
 impl TrackerCheck {
     pub fn start(natives: Natives, vehicle: Vehicle) -> Result<Option<Self>, &'static str> {
+        Self::start_for(natives, vehicle.cells())
+    }
+
+    pub fn start_for(natives: Natives, vehicle: [u64; 2]) -> Result<Option<Self>, &'static str> {
         let Some(item) = tracker(natives, vehicle)? else {
             return Ok(None);
         };
-        let [a, b] = vehicle.cells();
+        let [a, b] = vehicle;
         // SAFETY: the slot read confirmed a fitted tracker on this exact live vehicle. The remove
         // native requires a mod component (proved by the fitted item), and takes three cells.
         let removed = unsafe { natives.call_void(REMOVE_PART, &[a, b, item]) };
@@ -99,7 +193,10 @@ impl TrackerCheck {
         if self.remaining > 0.0 {
             return None;
         }
-        if !self.vehicle.exists() {
+        // SAFETY: DOES_ENTITY_EXIST takes the two stored vehicle reference cells.
+        if !unsafe { natives.call::<1>(0xD1F0_E988_2BD4_2914, &self.vehicle) }
+            .is_some_and(|[alive]| alive as u8 != 0)
+        {
             return Some("Vehicle despawned before tracker check");
         }
         Some(match tracker(natives, self.vehicle) {

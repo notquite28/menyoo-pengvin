@@ -1,16 +1,19 @@
-mod camera;
 mod gameplay;
+mod heat;
 mod locations;
 mod macros;
 mod native_actions;
 mod preset;
+mod pursuit;
+mod spawn_seat;
+mod travel;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gameplay::{Action, Trainer};
-use pengvin_kit::pengvin_mod::vehicles::{VEHICLES, Vehicle as VehicleModel};
+use gameplay::{Action, ActionSource, Trainer};
+use pengvin_kit::pengvin_mod::vehicles::VEHICLES;
 use pengvin_kit::prelude::*;
 use preset::Entry;
 
@@ -32,9 +35,9 @@ enum Page {
     Teleport,
     SavedLocations,
     World,
+    WeatherPresets,
     Weapons,
     Scripts,
-    Camera,
 }
 
 #[derive(Clone, Copy)]
@@ -62,9 +65,9 @@ impl Page {
             Self::Teleport => "Teleport",
             Self::SavedLocations => "Saved Locations",
             Self::World => "World",
+            Self::WeatherPresets => "All Weather Presets",
             Self::Weapons => "Weapons",
             Self::Scripts => "Scripts & Macros",
-            Self::Camera => "Camera",
         }
     }
 
@@ -79,13 +82,14 @@ impl Page {
                 ("World", Open(Self::World)),
                 ("Weapons", Open(Self::Weapons)),
                 ("Scripts & Macros", Open(Self::Scripts)),
-                ("Camera", Open(Self::Camera)),
             ],
             Self::Player => &[
                 ("Restore Health", Do(Heal)),
                 ("Clear Wanted Level", Do(ClearWanted)),
                 ("Toggle God Mode", Do(GodMode(None))),
                 ("Toggle Never Wanted", Do(NeverWanted(None))),
+                ("Toggle Invisibility", Do(Invisibility)),
+                ("Wipe Heat", Do(WipeHeat)),
             ],
             Self::Vehicle => &[
                 ("Vehicle Spawner", Open(Self::Spawner)),
@@ -93,7 +97,10 @@ impl Page {
                 ("Clean Vehicle", Do(Clean)),
                 ("Start Engine", Do(EngineOn)),
                 ("Stop Engine", Do(EngineOff)),
+                ("Flip Vehicle Upright", Do(FlipUpright)),
+                ("Toggle Door Locks", Do(LockDoors)),
                 ("Remove Tracker", Do(RemoveTracker)),
+                ("Toggle Bulletproof Tires", Do(BulletproofTires)),
             ],
             Self::Teleport => &[
                 ("Teleport to Waypoint", Do(Waypoint)),
@@ -111,14 +118,15 @@ impl Page {
                 ("Fog", Do(Weather("am_fog"))),
                 ("Rain", Do(Weather("am_rain"))),
                 ("Return Weather to Game", Do(ReleaseWeather)),
+                ("Toggle Freeze Clock", Do(FreezeClock)),
+                ("All Weather Presets", Open(Self::WeatherPresets)),
             ],
             Self::Weapons => &[
                 ("Refill Current Weapon", Do(RefillAmmo)),
                 ("Toggle Infinite Ammo", Do(InfiniteAmmo)),
                 ("Toggle No Reload", Do(NoReload)),
             ],
-            Self::Camera => &[("Toggle Detached Camera", Do(ToggleFreecam))],
-            Self::Spawner | Self::Scripts | Self::SavedLocations => &[],
+            Self::Spawner | Self::Scripts | Self::SavedLocations | Self::WeatherPresets => &[],
         }
     }
 }
@@ -130,12 +138,38 @@ struct Menu {
     selected: usize,
     queued: Option<Request>,
     pending: Option<Instant>,
+    seat: Option<(spawn_seat::Snapshot, preset::VehicleOptions)>,
+    seat_ready: bool,
+    seat_unavailable: bool,
     status: String,
     pad_previous: u32,
     saved_locations: Vec<locations::Location>,
+    player_toggles: [Option<bool>; 2],
+    ammo_toggles: [Option<bool>; 2],
+    tires: Option<bool>,
+    locked: Option<bool>,
+    invisible: Option<bool>,
+    clock_frozen: Option<bool>,
 }
 
 impl Menu {
+    fn toggle_indicator(&self, item: Item) -> Option<Option<bool>> {
+        let Item::Action(action) = item else {
+            return None;
+        };
+        Some(match action {
+            Action::GodMode(_) => self.player_toggles[0],
+            Action::NeverWanted(_) => self.player_toggles[1],
+            Action::InfiniteAmmo => self.ammo_toggles[0],
+            Action::NoReload => self.ammo_toggles[1],
+            Action::BulletproofTires => self.tires,
+            Action::LockDoors => self.locked,
+            Action::Invisibility => self.invisible,
+            Action::FreezeClock => self.clock_frozen,
+            _ => return None,
+        })
+    }
+
     fn close(&mut self, host: Host) {
         self.open = false;
         self.queued = None;
@@ -153,6 +187,7 @@ impl Menu {
             Page::Spawner => vehicles,
             Page::Scripts => scripts + 1,
             Page::SavedLocations => self.saved_locations.len() + 1,
+            Page::WeatherPresets => pengvin_kit::WEATHERS.len(),
             page => page.rows().len(),
         }
     }
@@ -164,6 +199,7 @@ impl Menu {
                 Page::Main => self.open = false,
                 Page::Spawner => self.visit(Page::Vehicle),
                 Page::SavedLocations => self.visit(Page::Teleport),
+                Page::WeatherPresets => self.visit(Page::World),
                 _ => self.visit(Page::Main),
             },
             VK_UP => self.selected = self.selected.checked_sub(1).unwrap_or(count - 1),
@@ -175,6 +211,11 @@ impl Menu {
                     self.queued = Some(Request::Spawn(self.selected));
                 }
                 Page::Spawner => {}
+                Page::WeatherPresets => {
+                    self.queued = Some(Request::Action(Action::Weather(
+                        pengvin_kit::WEATHERS[self.selected],
+                    )));
+                }
                 Page::SavedLocations => {
                     self.queued = Some(match self.selected.checked_sub(1) {
                         Some(index) => {
@@ -200,7 +241,20 @@ impl Menu {
 
     fn report(&mut self, status: impl Into<String>) {
         self.pending = None;
+        self.seat = None;
+        self.seat_ready = false;
+        self.seat_unavailable = false;
         self.status = status.into();
+    }
+
+    fn expire_spawn_reply(&mut self, now: Instant) {
+        if !self.seat_ready
+            && self
+                .pending
+                .is_some_and(|at| now.duration_since(at) >= SPAWN_TIMEOUT)
+        {
+            self.report("No spawn reply from PengVIn");
+        }
     }
 
     fn spawn_result(&mut self, payload: &str) {
@@ -209,7 +263,13 @@ impl Menu {
         }
         let message = payload.trim();
         if message == "ok" {
-            self.report("Host reported a vehicle spawn");
+            if self.seat.is_some() {
+                self.seat_ready = true;
+            } else if self.seat_unavailable {
+                self.report("Spawned; this build did not expose the vehicle pool for seating");
+            } else {
+                self.report("Host reported a vehicle spawn");
+            }
         } else if let Some(reason) = message.strip_prefix("err:") {
             self.report(format!("Spawn failed: {}", reason.trim()));
         }
@@ -223,12 +283,14 @@ struct Menyoo {
     trainer: Mutex<Trainer>,
     theme: Setting<usize>,
     passthrough: Setting<bool>,
+    seat_in_spawn: Setting<bool>,
     scripts: Vec<macros::Macro>,
     runner: Mutex<Option<macros::Runner>>,
 }
 
 impl Menyoo {
-    fn dispatch(&self, vehicle: &VehicleModel, ready: bool) -> Result<(), &'static str> {
+    fn dispatch(&self, entry: &Entry, ready: bool) -> Result<(), &'static str> {
+        let vehicle = entry.vehicle;
         let game = self.host.game();
         if !ready || game.is_faded_out() || game.is_switching_character() {
             return Err("Wait until story mode is ready");
@@ -249,7 +311,14 @@ impl Menyoo {
             .ground_below(Vec3::new(x, y, from.z + 3.0))
             .filter(|ground| (ground - from.z).abs() <= 3.0)
             .ok_or("Face a clear stretch of ground")?;
-        let order = format!("{} {x} {y} {} {heading}", vehicle.key, z + 0.3);
+        let target = Vec3::new(x, y, z + 0.3);
+        if self.seat_in_spawn.get() {
+            let snapshot = spawn_seat::Snapshot::take(self.host, player, vehicle.key, target);
+            let mut menu = self.menu.lock().unwrap();
+            menu.seat_unavailable = snapshot.is_none();
+            menu.seat = snapshot.map(|snapshot| (snapshot, entry.options));
+        }
+        let order = format!("{} {x} {y} {} {heading}", vehicle.key, target.z);
         self.host
             .events()
             .emit(SPAWN, &order, 0)
@@ -278,6 +347,7 @@ impl NativeMod for Menyoo {
                 .map(|vehicle| Entry {
                     label: vehicle.name.into(),
                     vehicle,
+                    options: preset::VehicleOptions::default(),
                 }),
         );
         let scripts_dir = Path::new(host.data_dir()).join("scripts");
@@ -317,6 +387,9 @@ impl NativeMod for Menyoo {
             passthrough: host
                 .toggle("passthrough", "Allow movement while Menyoo is open", false)
                 .add()?,
+            seat_in_spawn: host
+                .toggle("seat_in_spawn", "Seat player in spawned vehicle", true)
+                .add()?,
             scripts,
             runner: Mutex::default(),
         })
@@ -330,7 +403,7 @@ impl NativeMod for Menyoo {
     }
 
     fn tick(&self, _frame: u32, dt: f64, player_ready: bool) {
-        let (request, menu_open) = {
+        let (request, show_weapons, show_player, show_vehicle, show_world, seat) = {
             let mut menu = self.menu.lock().unwrap();
             if menu.open {
                 let input = self.host.input();
@@ -340,19 +413,28 @@ impl NativeMod for Menyoo {
                     input.block_title(BLOCK_KEYBOARD | BLOCK_MOUSE | BLOCK_ALL_PAD);
                 }
             }
-            if menu.pending.is_some_and(|at| at.elapsed() >= SPAWN_TIMEOUT) {
-                menu.report("No spawn reply from PengVIn");
-            }
+            menu.expire_spawn_reply(Instant::now());
             let request = menu.queued.take();
             if matches!(request, Some(Request::Spawn(_))) {
                 menu.pending = Some(Instant::now());
                 menu.status = "Waiting for PengVIn to spawn the vehicle...".into();
             }
-            (request, menu.open)
+            (
+                request,
+                menu.open && matches!(menu.page, Page::Weapons),
+                menu.open && matches!(menu.page, Page::Player),
+                menu.open && matches!(menu.page, Page::Vehicle),
+                menu.open && matches!(menu.page, Page::World),
+                if std::mem::take(&mut menu.seat_ready) {
+                    menu.seat.take()
+                } else {
+                    None
+                },
+            )
         };
         if let Some(Request::Spawn(index)) = request {
             // The host may deliver a result synchronously. Do not hold the menu lock.
-            if let Err(err) = self.dispatch(self.entries[index].vehicle, player_ready) {
+            if let Err(err) = self.dispatch(&self.entries[index], player_ready) {
                 let mut menu = self.menu.lock().unwrap();
                 if menu.pending.is_some() {
                     menu.report(err);
@@ -360,13 +442,16 @@ impl NativeMod for Menyoo {
             }
         }
         let mut runner = self.runner.lock().unwrap();
+        let mut trainer = self.trainer.lock().unwrap();
         match request {
             Some(Request::RunScript(index)) => {
+                trainer.cancel_macro_travel(self.host.natives());
                 let program = &self.scripts[index];
                 *runner = Some(macros::Runner::new(program));
                 self.menu.lock().unwrap().status = format!("Running {}", program.name);
             }
             Some(Request::StopScript) => {
+                trainer.cancel_macro_travel(self.host.natives());
                 self.menu.lock().unwrap().status = if runner.take().is_some() {
                     "Script stopped".into()
                 } else {
@@ -375,9 +460,13 @@ impl NativeMod for Menyoo {
             }
             _ => {}
         }
-        let mut trainer = self.trainer.lock().unwrap();
         if runner.is_none()
             && !trainer.active()
+            && !show_weapons
+            && !show_player
+            && !show_vehicle
+            && !show_world
+            && seat.is_none()
             && !matches!(request, Some(Request::Action(_) | Request::SaveLocation))
         {
             return;
@@ -388,8 +477,46 @@ impl NativeMod for Menyoo {
             .then(|| game.player())
             .flatten()
             .filter(|ped| !ped.is_dead());
-        if ready && let Some(result) = trainer.confirm_tracker(self.host.natives(), dt) {
+        let natives = self.host.natives();
+        if let Some(status) = trainer.poll_wipe(self.host, player, dt) {
+            self.menu.lock().unwrap().status = status.into();
+        }
+        if ready && let Some(result) = trainer.confirm_tracker(natives, dt) {
             self.menu.lock().unwrap().status = result.into();
+        }
+        if let Some((seat, options)) = seat {
+            let result = player
+                .ok_or("Spawned; player no longer available for seating")
+                .and_then(|player| seat.seat(self.host, player));
+            let status = match result {
+                Ok(vehicle) => {
+                    let applied = options.apply(natives, vehicle);
+                    if !applied {
+                        self.host.log(
+                            LogLevel::Warn,
+                            "The game refused one or more vehicle preset settings",
+                        );
+                    }
+                    if options.disable_tracker != Some(false) {
+                        trainer.spawned_tracker(natives, vehicle)
+                    } else if applied {
+                        "Driver seat requested; preset keeps its tracker"
+                    } else {
+                        "Driver seat requested; some preset settings were refused"
+                    }
+                }
+                Err(why) => why,
+            };
+            self.menu.lock().unwrap().report(status);
+        }
+        if let Some((source, result)) = trainer.poll_travel(natives, game, player, dt) {
+            self.menu.lock().unwrap().status = match (source, result) {
+                (ActionSource::Macro, Err(why)) => {
+                    *runner = None;
+                    format!("Script stopped: {why}")
+                }
+                (_, Ok(message) | Err(message)) => message.into(),
+            };
         }
         if matches!(request, Some(Request::SaveLocation)) {
             let pos = player
@@ -414,9 +541,10 @@ impl NativeMod for Menyoo {
         } else if let Some(Request::Action(action)) = request {
             let result = player
                 .ok_or("Wait until story mode is ready")
-                .and_then(|player| trainer.run(self.host, game, player, action));
+                .and_then(|player| trainer.run(self.host, game, player, action, ActionSource::Menu));
             self.menu.lock().unwrap().status = result.unwrap_or_else(|why| why).into();
-        } else if let Some(player) = player
+        } else if !trainer.travel_active()
+            && let Some(player) = player
             && let Some(running) = runner.as_mut()
         {
             use macros::Poll;
@@ -426,7 +554,7 @@ impl NativeMod for Menyoo {
                     None
                 }
                 Poll::Action(action) => trainer
-                    .run(self.host, game, player, action)
+                    .run(self.host, game, player, action, ActionSource::Macro)
                     .err()
                     .map(|why| format!("Script stopped: {why}")),
                 Poll::Waiting => None,
@@ -437,10 +565,36 @@ impl NativeMod for Menyoo {
                 self.menu.lock().unwrap().status = status;
             }
         }
-        trainer.update_camera(self.host, ready && player.is_some(), menu_open, dt);
         // Skip player writes while the title is loading or switching characters.
         if ready {
             trainer.maintain(player);
+        }
+        if show_player {
+            let invisible = player.and_then(|player| native_actions::invisible(natives, player));
+            let mut menu = self.menu.lock().unwrap();
+            menu.player_toggles = trainer.player_toggles();
+            menu.invisible = invisible;
+        }
+        if show_vehicle {
+            let vehicle = player.and_then(|player| player.vehicle());
+            let tires =
+                vehicle.and_then(|vehicle| preset::bulletproof_tires(natives, vehicle.cells()));
+            let locked = vehicle.and_then(|vehicle| native_actions::doors_locked(natives, vehicle));
+            let mut menu = self.menu.lock().unwrap();
+            menu.tires = tires;
+            menu.locked = locked;
+        }
+        if show_world {
+            let frozen = ready
+                .then(|| native_actions::clock_paused(natives))
+                .flatten();
+            self.menu.lock().unwrap().clock_frozen = frozen;
+        }
+        if show_weapons {
+            let ammo = [false, true].map(|clip| {
+                player.and_then(|ped| native_actions::ammo_enabled(natives, ped, clip))
+            });
+            self.menu.lock().unwrap().ammo_toggles = ammo;
         }
     }
 
@@ -543,6 +697,7 @@ impl NativeMod for Menyoo {
                 Page::Scripts => self.scripts[index - 1].name.as_str(),
                 Page::SavedLocations if index == 0 => "Save This Location",
                 Page::SavedLocations => menu.saved_locations[index - 1].name.as_str(),
+                Page::WeatherPresets => pengvin_kit::WEATHERS[index],
                 _ => options[index].0,
             };
             let top = y + (58.0 + 28.0 * row as f32) * scale;
@@ -556,6 +711,33 @@ impl NativeMod for Menyoo {
                 [1.0; 4]
             };
             text(top + 4.0 * scale, label, 0.95, color);
+            if let Some(value) = options
+                .get(index)
+                .and_then(|(_, item)| menu.toggle_indicator(*item))
+            {
+                let (word, fill) = match value {
+                    Some(true) => ("ON", [0.10, 0.35, 0.18, 1.0]),
+                    Some(false) => ("OFF", [0.29, 0.31, 0.37, 1.0]),
+                    None => ("?", [0.35, 0.25, 0.12, 1.0]),
+                };
+                let badge = x + width - 64.0 * scale;
+                screen.rect(
+                    badge,
+                    top + 3.0 * scale,
+                    52.0 * scale,
+                    20.0 * scale,
+                    fill,
+                    3.0 * scale,
+                );
+                screen.text(
+                    badge + 26.0 * scale,
+                    top + 4.0 * scale,
+                    word,
+                    0.85 * scale,
+                    [1.0; 4],
+                    1,
+                );
+            }
         }
         text(
             footer_y + 5.0 * scale,
@@ -597,6 +779,11 @@ mod tests {
             )
             .unwrap();
             std::fs::write(
+                scripts.join("Travel.ms"),
+                "teleport 3000 4000 0\nset_time 12:00\n",
+            )
+            .unwrap();
+            std::fs::write(
                 Path::new(host.data_dir()).join("Favourites.ini"),
                 "[favourites]\nOld Pier = 12, 34, 9",
             )
@@ -620,7 +807,7 @@ mod tests {
     #[test]
     fn installed_macro_starts_from_menu_and_stop_cancels_the_rest() {
         let title = Title::start::<MenyooWithMacro>();
-        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+        for vk in [VK_F7, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
             title.press(vk);
         }
         assert_eq!(title.world().clock, [18, 30, 0]);
@@ -689,6 +876,29 @@ mod tests {
     }
 
     #[test]
+    fn acknowledged_spawn_survives_the_reply_deadline() {
+        let requested_at = Instant::now();
+        let mut menu = Menu {
+            pending: Some(requested_at),
+            status: "Waiting for PengVIn to spawn the vehicle...".into(),
+            ..Menu::default()
+        };
+        menu.expire_spawn_reply(requested_at + SPAWN_TIMEOUT - Duration::from_millis(1));
+        assert!(menu.pending.is_some());
+
+        // The result callback has accepted the reply, but the tick has not seated the player.
+        menu.seat_ready = true;
+        menu.expire_spawn_reply(requested_at + SPAWN_TIMEOUT);
+        assert!(menu.seat_ready);
+        assert!(menu.pending.is_some());
+
+        menu.seat_ready = false;
+        menu.expire_spawn_reply(requested_at + SPAWN_TIMEOUT);
+        assert!(menu.pending.is_none());
+        assert_eq!(menu.status, "No spawn reply from PengVIn");
+    }
+
+    #[test]
     fn loading_and_missing_ground_never_enqueue_a_vehicle() {
         let title = Title::start::<Menyoo>();
         open_spawner(&title);
@@ -742,8 +952,78 @@ mod tests {
         title.press_pad(PAD_DPAD_DOWN);
         title.press_pad(PAD_A);
         assert!(title.world().player.invincible);
+        assert!(title.draw().texts().contains(&"ON"));
         title.press_pad(PAD_A);
         assert!(!title.world().player.invincible);
+        assert!(!title.draw().texts().contains(&"ON"));
+    }
+
+    #[test]
+    fn wipe_heat_is_separate_and_refuses_an_unrecognized_title() {
+        let title = Title::builder()
+            .host(|host| host.title_timestamp = 0)
+            .start::<Menyoo>();
+        title.world().player.wanted_level = 3;
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert_eq!(title.world().player.wanted_level, 3);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Wipe Heat is unavailable on this title build")
+        );
+    }
+
+    #[test]
+    fn wipe_heat_holds_then_restores_the_existing_cap_and_retries_reacquisition() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::builder()
+            .host(|host| host.title_timestamp = 1_794_606_036)
+            .start::<Menyoo>();
+        let cap = Arc::new(AtomicU64::new(4));
+        let read = Arc::clone(&cap);
+        let write = Arc::clone(&cap);
+        title.answer("0x1D4867B52FB3052E", move |_| [read.load(Relaxed)]);
+        title.answer("0x11DC91E6D75B42D3", move |args| {
+            write.store(args[0], Relaxed);
+            []
+        });
+        title.world().player.wanted_level = 3;
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Clearing pursuit and heat...")
+        );
+        assert_eq!(title.world().player.wanted_level, 0);
+        assert_eq!(cap.load(Relaxed), 0);
+        title.world().player.wanted_level = 2;
+        title.frame();
+        assert_eq!(title.world().player.wanted_level, 0);
+        title.wait(1100);
+        assert_eq!(cap.load(Relaxed), 4);
+        title.world().player.wanted_level = 1;
+        title.frame();
+        assert_eq!(cap.load(Relaxed), 0);
+        title.wait(1100);
+        assert_eq!(cap.load(Relaxed), 4);
+        title.world().player.wanted_level = 1;
+        title.frame();
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Police reacquired you; break line of sight and retry")
+        );
+        assert_eq!(
+            title.calls("0x11DC91E6D75B42D3"),
+            [vec![0], vec![4], vec![0], vec![4]]
+        );
     }
 
     #[test]
@@ -757,15 +1037,133 @@ mod tests {
         title.world().ground = Some(19.0);
         title.press(VK_RETURN);
         assert_eq!(title.world().player.position, [12.0, 34.0, 19.5]);
+    }
+
+    fn scene_fixture(title: &Title) -> Arc<std::sync::atomic::AtomicBool> {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let active = Arc::new(AtomicBool::new(false));
+        let query = Arc::clone(&active);
+        title.answer("0x3888A0D530BA20AF", move |_| [query.load(Relaxed).into()]);
+        let start = Arc::clone(&active);
+        title.answer("0x40D0E830AEC0755A", move |args| {
+            assert_eq!(f32::from_bits(args[0] as u32), 3000.0);
+            assert_eq!(f32::from_bits((args[0] >> 32) as u32), 4000.0);
+            start.store(true, Relaxed);
+            [1]
+        });
+        title.answer("0x9D5FCC36F5C8DF0E", |_| []);
+        let stop = Arc::clone(&active);
+        title.answer("0x63C1863CA574FEE6", move |_| {
+            stop.store(false, Relaxed);
+            []
+        });
         title.world().waypoint = Some([3000.0, 4000.0, 0.0]);
         title.world().ground = None;
-        title.press(VK_RETURN);
-        assert_eq!(title.world().player.position, [12.0, 34.0, 19.5]);
+        active
+    }
+
+    #[test]
+    fn distant_teleport_preserves_origin_until_collision_is_ready() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let active = scene_fixture(&title);
+        let ready = Arc::new(AtomicBool::new(false));
+        let query = Arc::clone(&ready);
+        title.answer("0xA3F8F868F6F608E4", move |_| [query.load(Relaxed).into()]);
+        let from = title.world().player.position;
+        for vk in [VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(active.load(Relaxed));
+        assert_eq!(title.world().player.position, from);
+        title.world().ground = Some(17.0);
+        title.frame();
+        assert_eq!(title.world().player.position, from);
+        ready.store(true, Relaxed);
+        title.frame();
+        assert_eq!(title.world().player.position, [3000.0, 4000.0, 17.5]);
+        assert!(!active.load(Relaxed));
+    }
+
+    #[test]
+    fn failed_distant_teleport_stops_its_scene_and_keeps_origin() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let title = Title::start::<Menyoo>();
+        let active = scene_fixture(&title);
+        title.answer("0xA3F8F868F6F608E4", |_| [0]);
+        let from = title.world().player.position;
+        for vk in [VK_F7, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        title.wait(8100);
+        assert!(!active.load(Relaxed));
+        assert_eq!(title.world().player.position, from);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Destination ground did not load; player was not moved")
+        );
+    }
+
+    #[test]
+    fn manual_teleport_timeout_leaves_the_running_macro_intact() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let title = Title::start::<MenyooWithMacro>();
+        let active = scene_fixture(&title);
+        title.answer("0xA3F8F868F6F608E4", |_| [0]);
+        let from = title.world().player.position;
+        for vk in [VK_F7, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+            title.press(vk);
+        }
+        for vk in [VK_BACK, VK_DOWN, VK_DOWN, VK_RETURN, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(active.load(Relaxed));
+        title.wait(8100);
+        assert!(!active.load(Relaxed));
+        assert_eq!(title.world().player.position, from);
+        title.wait(400);
+        assert_eq!(title.world().clock, [23, 15, 0]);
+    }
+
+    #[test]
+    fn stopping_or_replacing_a_macro_cancels_its_pending_teleport() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        for replace in [false, true] {
+            let title = Title::start::<MenyooWithMacro>();
+            let active = scene_fixture(&title);
+            let ready = Arc::new(AtomicBool::new(false));
+            let query = Arc::clone(&ready);
+            title.answer("0xA3F8F868F6F608E4", move |_| [query.load(Relaxed).into()]);
+            let from = title.world().player.position;
+            for vk in [VK_F7, VK_UP, VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN] {
+                title.press(vk);
+            }
+            assert!(active.load(Relaxed));
+            title.press(VK_UP);
+            if !replace {
+                title.press(VK_UP);
+            }
+            title.world().ground = Some(17.0);
+            ready.store(true, Relaxed);
+            title.press(VK_RETURN);
+            title.wait(400);
+            assert!(!active.load(Relaxed));
+            assert_eq!(title.world().player.position, from);
+            if replace {
+                assert_eq!(title.world().clock, [23, 15, 0]);
+            } else {
+                assert!(title.draw().texts().contains(&"Script stopped"));
+            }
+        }
     }
 
     #[test]
     fn vehicle_tools_repair_and_clean_the_current_car() {
         let title = Title::start::<Menyoo>();
+        title.answer("0xB0DB962C379802EB", |_| [0]);
+        title.answer("0x04A118052839F2CC", |_| [1]);
         title.world().vehicle = Some(pengvin_test::Vehicle {
             engine_health: 0.25,
             body_health: 0.5,
@@ -792,10 +1190,151 @@ mod tests {
     }
 
     #[test]
+    fn player_invisibility_round_trips_through_the_menu() {
+        let title = Title::start::<Menyoo>();
+        for vk in [VK_F7, VK_RETURN, VK_UP, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(!title.world().player.visible);
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert!(title.world().player.visible);
+        assert!(!title.draw().texts().contains(&"ON"));
+    }
+
+    #[test]
+    fn clock_freeze_follows_live_state_and_resumes() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        let paused = Arc::new(AtomicU64::new(1));
+        let live = Arc::clone(&paused);
+        title.answer("0xE140157F368C1995", move |_| [live.load(Relaxed)]);
+        let live = Arc::clone(&paused);
+        title.answer("0x6D40C881B2E5A6F3", move |args| {
+            live.store(args[0], Relaxed);
+            []
+        });
+        for vk in [VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_UP] {
+            title.press(vk);
+        }
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!(paused.load(Relaxed), 0);
+        assert!(title.draw().texts().contains(&"OFF"));
+        title.press(VK_RETURN);
+        assert_eq!(paused.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn door_lock_toggle_preserves_special_modes() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        title.answer("0x04A118052839F2CC", |_| [1]);
+        title.world().vehicle = Some(pengvin_test::Vehicle::default());
+        let state = Arc::new(AtomicU64::new(11));
+        let live = Arc::clone(&state);
+        title.answer("0xB0DB962C379802EB", move |_| [live.load(Relaxed)]);
+        let live = Arc::clone(&state);
+        title.answer("0xF8A2AA2669087595", move |args| {
+            assert_eq!(&args[..2], &pengvin_test::VEHICLE);
+            live.store(args[2], Relaxed);
+            []
+        });
+        for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert!(title.calls("0xF8A2AA2669087595").is_empty());
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Door lock state unavailable or controlled by the game")
+        );
+        state.store(0, Relaxed);
+        title.press(VK_RETURN);
+        assert_eq!(state.load(Relaxed), 2);
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!(state.load(Relaxed), 1);
+        assert!(!title.draw().texts().contains(&"ON"));
+    }
+
+    #[test]
+    fn upright_reports_when_ground_placement_fails() {
+        let title = Title::start::<Menyoo>();
+        title.answer("0x04A118052839F2CC", |_| [1]);
+        title.answer("0xB0DB962C379802EB", |_| [0]);
+        for vk in [
+            VK_F7, VK_DOWN, VK_RETURN, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert!(title.calls("0xFE1F80AD8D9CCCDA").is_empty());
+        assert!(title.draw().texts().contains(&"Get in a vehicle first"));
+
+        title.world().vehicle = Some(pengvin_test::Vehicle::default());
+        title.answer("0xFE1F80AD8D9CCCDA", |_| [0]);
+        title.press(VK_RETURN);
+        assert!(
+            title
+                .draw()
+                .texts()
+                .contains(&"Could not place the vehicle upright; try on clear ground")
+        );
+
+        title.answer("0xFE1F80AD8D9CCCDA", |_| [1]);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Vehicle placed upright"));
+    }
+
+    #[test]
+    fn bulletproof_tires_updates_the_occupied_vehicle_and_badge() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let title = Title::start::<Menyoo>();
+        title.answer("0xB0DB962C379802EB", |_| [0]);
+        title.world().vehicle = Some(pengvin_test::Vehicle::default());
+        let can_burst = Arc::new(AtomicU64::new(1));
+        let state = Arc::clone(&can_burst);
+        title.answer("0x04A118052839F2CC", move |_| [state.load(Relaxed)]);
+        let state = Arc::clone(&can_burst);
+        title.answer("0xCAEF901A142F5B16", move |args| {
+            assert_eq!(&args[..2], &pengvin_test::VEHICLE);
+            state.store(args[2], Relaxed);
+            []
+        });
+        for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_UP, VK_RETURN] {
+            title.press(vk);
+        }
+        assert_eq!(can_burst.load(Relaxed), 0);
+        assert!(title.draw().texts().contains(&"ON"));
+        title.press(VK_RETURN);
+        assert_eq!(can_burst.load(Relaxed), 1);
+        assert!(title.draw().texts().contains(&"OFF"));
+    }
+
+    #[test]
+    fn weather_catalog_can_select_a_preset_outside_the_shortcuts() {
+        let title = Title::start::<Menyoo>();
+        title.answer("0xE140157F368C1995", |_| [0]);
+        for vk in [
+            VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_UP, VK_RETURN, VK_UP, VK_RETURN,
+        ] {
+            title.press(vk);
+        }
+        assert!(title.world().weather_is("sandstorm"));
+        assert!(title.world().weather_is_kept);
+        title.press(VK_BACK);
+        title.press(VK_NEXT);
+        title.press(VK_RETURN);
+        assert!(!title.world().weather_is_kept);
+    }
+
+    #[test]
     fn world_controls_set_time_then_release_owned_weather() {
         let title = Title::start::<Menyoo>();
+        title.answer("0xE140157F368C1995", |_| [0]);
         for vk in [
-            VK_F7, VK_UP, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_NEXT, VK_RETURN,
+            VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_RETURN, VK_NEXT, VK_RETURN,
         ] {
             title.press(vk);
         }
@@ -828,12 +1367,14 @@ mod tests {
     fn tracker_removal_waits_for_the_actual_slot_to_clear() {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let title = Title::start::<Menyoo>();
+        title.answer("0xB0DB962C379802EB", |_| [0]);
+        title.answer("0x04A118052839F2CC", |_| [1]);
         title.world().vehicle = Some(pengvin_test::Vehicle::default());
         let slot = Arc::new(AtomicU64::new(0x3A40_2C7E));
         let read = Arc::clone(&slot);
         title.answer("0x5F92584040AFFA8B", move |_| [read.load(Relaxed)]);
         title.answer("0xBAF45734DD937C4E", |_| []);
-        for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_UP, VK_RETURN] {
+        for vk in [VK_F7, VK_DOWN, VK_RETURN, VK_UP, VK_UP, VK_RETURN] {
             title.press(vk);
         }
         assert!(
@@ -856,6 +1397,60 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_spawned_tracker_removals_are_both_confirmed() {
+        const FIRST: [u64; 2] = [1000, 2];
+        const SECOND: [u64; 2] = [2000, 2];
+
+        struct OverlappingSpawns(Host, Mutex<(Trainer, bool)>);
+        impl NativeMod for OverlappingSpawns {
+            fn init(host: Host) -> Result<Self, String> {
+                Ok(Self(host, Mutex::default()))
+            }
+
+            fn tick(&self, _: u32, dt: f64, _: bool) {
+                let mut state = self.1.lock().unwrap();
+                let (trainer, started) = &mut *state;
+                let natives = self.0.natives();
+                if std::mem::replace(started, true) {
+                    trainer.confirm_tracker(natives, dt);
+                } else {
+                    trainer.spawned_tracker(natives, FIRST);
+                    trainer.spawned_tracker(natives, SECOND);
+                }
+            }
+        }
+
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let title = Title::start::<OverlappingSpawns>();
+        let first_removed = Arc::new(AtomicBool::new(false));
+        let second_removed = Arc::new(AtomicBool::new(false));
+        let (first, second) = (Arc::clone(&first_removed), Arc::clone(&second_removed));
+        title.answer("0x5F92584040AFFA8B", move |args| {
+            let removed = if args[..2] == FIRST { &first } else { &second };
+            [if removed.load(Relaxed) { 0 } else { 0x3A40_2C7E }]
+        });
+        title.answer("0xBAF45734DD937C4E", move |args| {
+            let removed = if args[..2] == FIRST {
+                &first_removed
+            } else {
+                &second_removed
+            };
+            removed.store(true, Relaxed);
+            []
+        });
+        title.answer("0xD1F0E9882BD42914", |_| [1]);
+        title.wait(600);
+
+        let reads = title.calls("0x5F92584040AFFA8B");
+        for vehicle in [FIRST, SECOND] {
+            assert_eq!(
+                reads.iter().filter(|args| args[..2] == vehicle).count(),
+                2
+            );
+        }
+    }
+
+    #[test]
     fn infinite_ammo_switches_the_live_state_in_both_directions() {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let title = Title::start::<Menyoo>();
@@ -867,39 +1462,50 @@ mod tests {
             write.store(args[2], Relaxed);
             []
         });
-        for vk in [VK_F7, VK_UP, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
+        title.answer("0xA4B340BDB0255DE6", |_| [0]);
+        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_DOWN, VK_RETURN] {
             title.press(vk);
         }
         assert_eq!(state.load(Relaxed), 1);
+        assert!(title.draw().texts().contains(&"ON"));
         title.press(VK_RETURN);
         assert_eq!(state.load(Relaxed), 0);
+        assert!(!title.draw().texts().contains(&"ON"));
     }
 
     #[test]
-    fn detached_camera_moves_only_outside_menu_and_releases_its_handle() {
+    fn refill_updates_the_current_weapons_reserve_before_refilling_clip() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         let title = Title::start::<Menyoo>();
-        title.answer("0xB7CB1BED799F158E", |_| [1]);
-        title.answer("0xA7D6A859FDAD2D4A", |_| [0, 0]);
-        title.answer("0x311391AF095691A5", |_| [70.0_f32.to_bits().into()]);
-        title.answer("0xD81D29F467466460", |_| [42]);
-        title.answer("0x1B6BD1B0CCD7EE98", |_| []);
-        title.answer("0x3AC92C60BBEA0759", |_| [1]);
-        title.answer("0x611B6219061182BE", |_| []);
-        title.answer("0x2802AEBAB1981F49", |_| []);
-        for vk in [VK_F7, VK_UP, VK_RETURN, VK_RETURN] {
+        title.world().player.weapon = Some(0x5875_B5DC);
+        title.answer("0xBA8D5AFA8221D032", |_| [0]);
+        title.answer("0xA4B340BDB0255DE6", |_| [0]);
+        title.answer("0xCD94608B80152C74", |args| {
+            assert_eq!(args[2], 0x5875_B5DC);
+            [0x1234]
+        });
+        title.answer("0x85DF36CC23E9EDD3", |args| {
+            assert_eq!(args[3], 0x5875_B5DC);
+            // SAFETY: the MAX_AMMO call hands the native a live writable int.
+            unsafe {
+                (args[2] as *mut i32).write(100);
+            }
+            [1]
+        });
+        let ammo = Arc::new(AtomicU64::new(0));
+        let reserve = Arc::clone(&ammo);
+        title.answer("0xEE189281A02E1E0F", move |args| {
+            assert_eq!(&args[2..], &[0x1234, 100, 0]);
+            reserve.store(args[3], Relaxed);
+            []
+        });
+        title.answer("0x543FAA0BF5D54848", move |_| {
+            assert_eq!(ammo.load(Relaxed), 100);
+            [1]
+        });
+        for vk in [VK_F7, VK_UP, VK_UP, VK_RETURN, VK_RETURN] {
             title.press(vk);
         }
-        title.hold(VK_W, 100);
-        assert!(title.calls("0x611B6219061182BE").is_empty());
-        title.press(VK_F7);
-        title.hold(VK_W, 100);
-        let movement = title.calls("0x611B6219061182BE");
-        let first = &movement[0];
-        assert_eq!(first[0], 42);
-        assert!(f32::from_bits((first[1] >> 32) as u32) > -5.0);
-        title.press(VK_F7);
-        title.press(VK_RETURN);
-        assert_eq!(title.calls("0x2802AEBAB1981F49"), [vec![42, 0]]);
-        assert_eq!(title.calls("0x1B6BD1B0CCD7EE98").last().unwrap()[0], 0);
+        assert!(title.draw().texts().contains(&"Ammo refilled"));
     }
 }
