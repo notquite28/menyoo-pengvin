@@ -148,6 +148,7 @@ type UnflinchableState = ([u64; 2], Vec<(u32, bool)>);
 
 #[derive(Default)]
 pub struct Trainer {
+    pub(crate) apex: crate::vehicle_parts::Workshop,
     god_mode: bool,
     protected: Option<Entity>,
     never_wanted: bool,
@@ -710,9 +711,9 @@ impl Trainer {
         match TrackerCheck::start_for(natives, vehicle) {
             Ok(Some(check)) => {
                 self.tracker_checks.push(check);
-                "Driver seat requested; checking tracker removal"
+                "checking tracker removal"
             }
-            Ok(None) => "Driver seat requested; no tracker fitted",
+            Ok(None) => "no tracker fitted",
             Err(why) => why,
         }
     }

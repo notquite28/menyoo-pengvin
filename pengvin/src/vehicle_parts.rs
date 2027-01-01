@@ -1,5 +1,9 @@
+use std::collections::HashMap;
+use std::path::Path;
+
 use pengvin_kit::pengvin_mod::hooks::Memory;
 use pengvin_kit::prelude::{Host, Vehicle};
+use serde::Deserialize;
 
 use crate::spawn_seat;
 
@@ -18,14 +22,13 @@ const ITEM_STORE: usize = 0x0AB8_3EB8;
 const ITEM_BASE: usize = 0x0AB8_3EC0;
 const READ_SLOT: u64 = 0x5F92_5840_40AF_FA8B;
 const ITEM_SLOT: u64 = 0xAC7E_989C_A030_3B7A;
-const ROLL_CAGE: u32 = 0x7570_5483;
 const ADD_QUEUE: usize = 0x288;
 const REMOVE_QUEUE: usize = 0x290;
+const STOCK: u32 = 0;
 
-// Individual parts, not composite kits or wheel assemblies. Replacing a composite
-// requires tracking every slot it affects instead of just the selected slot.
-const SLOTS: &[(u32, &str)] = &[
-    (ROLL_CAGE, "Roll Cage"),
+// Labels for the most common slots when names.json and title text aren't available.
+const SLOT_LABELS: &[(u32, &str)] = &[
+    (0x7570_5483, "Roll Cage"),
     (0xD418_625E, "Chassis"),
     (0xC183_FDE2, "Sub Frame"),
     (0xC087_40AD, "Exterior Rollbars"),
@@ -57,13 +60,60 @@ const SLOTS: &[(u32, &str)] = &[
     (0x805D_8F10, "Livery"),
 ];
 
-// Model-owned part omitted from the regular shop list. Hash and name from
-// Menyoo DX12's released names.json; model key is PengVIn's cometretro entry.
-const FACTORY_PARTS: &[(u64, u32, &str)] = &[(
-    0xD13C_8787_9EDB_AE35,
-    0x851E_E07C,
-    "High-Street Roll Cage #9 (Factory)",
-)];
+// The DX12 shop filter retains these performance upgrades even with a zero shop mask.
+const ALWAYS_SHOP: [u32; 4] = [0xF58A_DD5B, 0x045F_8274, 0x0E23_8755, 0x587B_20F4];
+
+#[derive(Default)]
+pub(crate) struct Workshop {
+    names: Option<HashMap<u32, String>>,
+    edits: HashMap<([u64; 2], u32, u32), SlotEdit>,
+}
+
+#[derive(Clone, Copy)]
+struct SlotEdit {
+    stock: u32,
+    outgoing: u32,
+    submitted: u32,
+}
+
+impl SlotEdit {
+    fn matches(self, current: u32) -> bool {
+        current == self.outgoing || current == self.submitted
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CatalogNames {
+    #[serde(default)]
+    vehicle_mod_items: HashMap<String, String>,
+}
+
+fn load_names(host: Host) -> HashMap<u32, String> {
+    [
+        Path::new(host.data_dir()).join("names.json"),
+        Path::new(host.mod_dir()).join("menyooStuff/names.json"),
+        Path::new(host.title_dir()).join("mods/menyooStuff/names.json"),
+    ]
+    .into_iter()
+    .filter_map(|path| std::fs::read_to_string(path).ok())
+    .filter_map(|text| {
+        serde_json::from_str::<CatalogNames>(text.trim_start_matches('\u{feff}')).ok()
+    })
+    .map(|names| names.vehicle_mod_items)
+    .find(|names| !names.is_empty())
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|(key, label)| {
+        let key = key.trim();
+        let key = key
+            .strip_prefix("0x")
+            .or_else(|| key.strip_prefix("0X"))
+            .unwrap_or(key);
+        let hash = u32::from_str_radix(key, 16).ok()?;
+        (hash != STOCK && valid_label(&label)).then_some((hash, label))
+    })
+    .collect()
+}
 
 #[derive(Debug)]
 pub(crate) struct Garage {
@@ -103,8 +153,80 @@ struct Target {
     cells: [u64; 2],
     id: u32,
     component: usize,
-    model: u64,
     kit: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Catalog {
+    memory: Memory,
+    offsets: usize,
+    pool: usize,
+    count: usize,
+    sorted: bool,
+}
+
+impl Catalog {
+    fn entry(self, index: usize) -> Option<(u32, usize)> {
+        let offset = word(self.memory, self.offsets + index * 4)? as usize;
+        if offset == 0 {
+            return None;
+        }
+        let entry = self.pool + offset;
+        Some((word(self.memory, entry + 0x20)?, entry))
+    }
+
+    fn entries(self) -> impl Iterator<Item = (u32, usize)> {
+        (0..self.count).filter_map(move |index| self.entry(index))
+    }
+
+    fn find(self, item: u32) -> Option<usize> {
+        if !self.sorted {
+            return self
+                .entries()
+                .find(|&(hash, _)| hash == item)
+                .map(|(_, entry)| entry);
+        }
+        let (mut lo, mut hi) = (0, self.count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (hash, entry) = self.entry(mid)?;
+            match hash.cmp(&item) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Equal => return Some(entry),
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    }
+
+    fn shop_eligible(self, entry: usize) -> Option<bool> {
+        if read(self.memory, entry + 0x19) != Some([1]) {
+            return None;
+        }
+        let info = address(self.memory, entry + 0x10)?;
+        let [a, b, c, d, e, f] = read(self.memory, info + 0x40)?;
+        Some(a | b | c | d | e | (f & 0x0F) != 0)
+    }
+
+    fn shop_flags(self, slots: &[(u32, Vec<u32>)]) -> HashMap<u32, Option<bool>> {
+        let mut flags: HashMap<_, _> = slots
+            .iter()
+            .flat_map(|(_, parts)| parts.iter().map(|&hash| (hash, None)))
+            .collect();
+        if self.sorted {
+            for (&hash, value) in &mut flags {
+                *value = self.find(hash).and_then(|entry| self.shop_eligible(entry));
+            }
+        } else {
+            // One walk, not one linear search per offered part.
+            for (hash, entry) in self.entries() {
+                if let Some(value) = flags.get_mut(&hash) {
+                    *value = self.shop_eligible(entry);
+                }
+            }
+        }
+        flags
+    }
 }
 
 fn pointer(value: u64) -> Option<usize> {
@@ -149,11 +271,6 @@ impl Target {
             .ok()
             .and_then(pointer)
             .ok_or("This vehicle does not support parts")?;
-        let model = address(memory, entity + 0x20)
-            .and_then(|info| read(memory, info + 0x60))
-            .map(u64::from_le_bytes)
-            .filter(|&model| model != 0)
-            .ok_or("Could not read the vehicle model")?;
         let kit = word(memory, component + 0x2E0).ok_or("Could not read the vehicle mod kit")?;
         Ok(Self {
             host,
@@ -162,7 +279,6 @@ impl Target {
             cells,
             id,
             component,
-            model,
             kit,
         })
     }
@@ -215,39 +331,25 @@ impl Target {
         let ptr =
             pointer(unsafe { self.memory.call_win64(self.base + TEXT, &[hash.into(), 0]) }.ok()?)?;
         crate::title_memory::read_text(self.memory, ptr, &mut [0; 128])
-            .filter(|&text| text != "NULL")
+            .filter(|&text| valid_label(text))
             .map(str::to_owned)
     }
 
-    fn part_info(&self, item: u32) -> Option<usize> {
+    fn catalog(&self) -> Option<Catalog> {
         let store = address(self.memory, self.base + ITEM_STORE)?;
         let pool = address(self.memory, self.base + ITEM_BASE)?;
         let offsets = address(self.memory, store + 0x18)?;
         let count = word(self.memory, store + 0x14)? as usize;
-        if count == 0 || count > 250_000 {
+        if !(1..=262_144).contains(&count) {
             return None;
         }
-        let mut entry = |index: usize| {
-            let offset = word(self.memory, offsets + index * 4)? as usize;
-            (offset != 0).then(|| pool + offset)
-        };
-        if read::<2>(self.memory, store + 0x20).is_some_and(|[a, b]| a == 1 && b != 1) {
-            let (mut lo, mut hi) = (0, count);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let ptr = entry(mid)?;
-                match word(self.memory, ptr + 0x20)?.cmp(&item) {
-                    std::cmp::Ordering::Less => lo = mid + 1,
-                    std::cmp::Ordering::Equal => return Some(ptr),
-                    std::cmp::Ordering::Greater => hi = mid,
-                }
-            }
-            None
-        } else {
-            (0..count)
-                .filter_map(&mut entry)
-                .find(|&ptr| word(self.memory, ptr + 0x20) == Some(item))
-        }
+        Some(Catalog {
+            memory: self.memory,
+            offsets,
+            pool,
+            count,
+            sorted: read::<2>(self.memory, store + 0x20).is_some_and(|[a, b]| a == 1 && b != 1),
+        })
     }
 
     fn unblock(&self, info: usize) -> Result<(), &'static str> {
@@ -380,67 +482,117 @@ impl Target {
         .map(|_| part)
     }
 
-    fn scan(&self) -> Result<Garage, &'static str> {
-        let factory: Vec<_> = FACTORY_PARTS
-            .iter()
-            .filter(|&&(model, _, _)| model == self.model)
-            .filter_map(|&(_, item, name)| {
-                let slot = item_slot(self.host, item).filter(|&slot| slot != 0)?;
-                Some((slot, item, name))
-            })
-            .collect();
-        let unlisted = factory
-            .iter()
-            .filter(|&&(slot, _, _)| !SLOTS.iter().any(|&(hash, _)| hash == slot))
-            .map(|&(slot, _, _)| (slot, "Roll Cage"));
-        let offered = self.list(None)?;
-        let mut slots = Vec::new();
-        for (hash, label) in SLOTS.iter().copied().chain(unlisted) {
-            let factory_in_slot = || factory.iter().filter(|&&(slot, _, _)| slot == hash);
-            let mut items = if offered.contains(&hash) {
-                self.list(Some(hash))?
-            } else {
-                Vec::new()
-            };
-            items.extend(factory_in_slot().map(|&(_, item, _)| item));
-            if items.is_empty() {
-                continue;
+    fn key(&self, slot: u32) -> ([u64; 2], u32, u32) {
+        (self.cells, self.kit, slot)
+    }
+
+    fn include_installed_slots(&self, slots: &mut Vec<u32>) {
+        // The garage shop array can omit the slot of an already fitted factory part.
+        let Some(count @ 1..=512) = word(self.memory, self.component + 0x304) else {
+            return;
+        };
+        let Some(items) = address(self.memory, self.component + 0x308) else {
+            return;
+        };
+        for i in 0..count as usize {
+            if let Some(slot) = address(self.memory, items + i * 8)
+                .and_then(|entry| word(self.memory, entry + 0x20))
+                .filter(|&item| item != STOCK)
+                .and_then(|item| item_slot(self.host, item))
+                && !slots.contains(&slot)
+            {
+                slots.push(slot);
             }
+        }
+    }
+
+    fn scan(&self, workshop: &Workshop) -> Result<Garage, &'static str> {
+        let mut categories = self.list(None)?;
+        self.include_installed_slots(&mut categories);
+        for &(vehicle, kit, slot) in workshop.edits.keys() {
+            if vehicle == self.cells && kit == self.kit && !categories.contains(&slot) {
+                categories.push(slot);
+            }
+        }
+        categories.sort_unstable();
+        categories.dedup();
+        let offers: Vec<_> = categories
+            .into_iter()
+            // Wear, rust and trackers aren't shop upgrades.
+            .filter(|slot| !matches!(slot, 0 | 0x7593_9B79 | 0xC22B_0BD3 | 0x8C57_0222))
+            .map(|slot| {
+                let mut items = self.list(Some(slot))?;
+                items.sort_unstable();
+                items.dedup();
+                items.retain(|&item| item != STOCK && item_slot(self.host, item) == Some(slot));
+                Ok((slot, items))
+            })
+            .collect::<Result<_, _>>()?;
+        let flags = self.catalog().map(|catalog| catalog.shop_flags(&offers));
+        let mut slots = Vec::new();
+        for (hash, items) in offers {
             let current = self
                 .current(hash)
                 .ok_or("Couldn't read the equipped part")?;
-            items.sort_unstable();
-            items.dedup();
-            let mut parts = Vec::with_capacity(items.len());
-            for item in items {
-                if item == 0 || item_slot(self.host, item) != Some(hash) {
-                    continue;
-                }
-                let label = factory_in_slot()
-                    .find(|&(_, part, _)| *part == item)
-                    .map(|&(_, _, name)| name.to_owned())
-                    .or_else(|| self.text(item));
-                if label.as_deref().is_some_and(is_damage_variant) {
-                    continue;
-                }
-                parts.push(Part {
-                    hash: item,
-                    label: label.unwrap_or_else(|| format!("Part 0x{item:08X}")),
-                });
+            let edited = workshop
+                .edits
+                .get(&self.key(hash))
+                .is_some_and(|edit| edit.matches(current));
+            let mut choices: Vec<_> = items
+                .into_iter()
+                .filter_map(|item| {
+                    let label = self.label(workshop, item);
+                    if label.as_deref().is_some_and(is_damage_variant) {
+                        return None;
+                    }
+                    let shop = flags
+                        .as_ref()
+                        .and_then(|flags| flags.get(&item).copied().flatten());
+                    Some((item, label, shop))
+                })
+                .collect();
+            let has_shop_item = choices.iter().any(|(_, _, shop)| *shop == Some(true));
+            choices.retain(|(item, label, shop)| {
+                *shop != Some(false)
+                    || ALWAYS_SHOP.contains(item)
+                    || (!has_shop_item && label.is_some())
+            });
+            if !edited && !choices.iter().any(|(item, _, _)| *item != current) {
+                continue;
             }
-            if !parts.is_empty()
-                && (hash == ROLL_CAGE
-                    || factory_in_slot().next().is_some()
-                    || parts.iter().any(|part| part.hash != current))
+            if current != STOCK
+                && !choices.iter().any(|(item, _, _)| *item == current)
+                && item_slot(self.host, current) == Some(hash)
             {
-                parts.sort_by(|a, b| a.label.cmp(&b.label));
-                slots.push(Slot {
-                    hash,
-                    label: label.to_owned(),
-                    parts,
-                });
+                let label = self.label(workshop, current);
+                if !label.as_deref().is_some_and(is_damage_variant) {
+                    choices.push((current, label, None));
+                }
             }
+            let mut parts: Vec<_> = choices
+                .into_iter()
+                .map(|(hash, label, _)| Part {
+                    hash,
+                    label: label.unwrap_or_else(|| format!("Part 0x{hash:08X}")),
+                })
+                .collect();
+            parts.sort_unstable_by(|a, b| a.label.cmp(&b.label).then_with(|| a.hash.cmp(&b.hash)));
+            parts.push(Part {
+                hash: STOCK,
+                label: "Stock / None".into(),
+            });
+            let label = self
+                .label(workshop, hash)
+                .or_else(|| {
+                    SLOT_LABELS
+                        .iter()
+                        .find(|(slot, _)| *slot == hash)
+                        .map(|(_, name)| (*name).into())
+                })
+                .unwrap_or_else(|| format!("Mod Slot 0x{hash:08X}"));
+            slots.push(Slot { hash, label, parts });
         }
+        slots.sort_unstable_by(|a, b| a.label.cmp(&b.label).then_with(|| a.hash.cmp(&b.hash)));
         Ok(Garage {
             vehicle: self.cells,
             slots,
@@ -448,13 +600,33 @@ impl Target {
         })
     }
 
-    fn install(&self, garage: &Garage, slot: u32, item: u32) -> Result<&'static str, &'static str> {
+    fn label(&self, workshop: &Workshop, hash: u32) -> Option<String> {
+        workshop
+            .names
+            .as_ref()
+            .and_then(|names| names.get(&hash))
+            .map(|name| {
+                name.trim()
+                    .strip_prefix("slotid_vmod_")
+                    .unwrap_or(name.trim())
+                    .replace('_', " ")
+            })
+            .or_else(|| self.text(hash))
+    }
+
+    fn install(
+        &self,
+        workshop: &mut Workshop,
+        garage: &Garage,
+        slot: u32,
+        choice: u32,
+    ) -> Result<&'static str, &'static str> {
         if garage.vehicle != self.cells || garage.kit != self.kit {
             return Err("Vehicle or mod kit changed; scan again");
         }
         if !garage.slots.iter().any(|category| {
-            category.hash == slot && category.parts.iter().any(|part| part.hash == item)
-        }) || item_slot(self.host, item) != Some(slot)
+            category.hash == slot && category.parts.iter().any(|part| part.hash == choice)
+        }) || (choice != STOCK && item_slot(self.host, choice) != Some(slot))
         {
             return Err("That part doesn't belong to this slot");
         }
@@ -464,13 +636,52 @@ impl Target {
         {
             return Err("Wait for the vehicle's current part changes");
         }
-        let current = self.current(slot).ok_or("Couldn't read the equipped part")?;
+        let current = self
+            .current(slot)
+            .ok_or("Couldn't read the equipped part")?;
+        let key = self.key(slot);
+        let edit = workshop
+            .edits
+            .get(&key)
+            .copied()
+            .filter(|edit| edit.matches(current));
+        let restoring = choice == STOCK;
+        let item = match (restoring, edit) {
+            (true, Some(edit)) => edit.stock,
+            (true, None) => return Ok("Apex Parts hasn't changed this slot"),
+            (false, _) => choice,
+        };
         if current == item {
-            return Ok("Part is already installed");
+            return Ok(if restoring {
+                "Slot is already at stock"
+            } else {
+                "Part is already installed"
+            });
         }
-        if let Some(info) = self.part_info(item) {
+        if item != STOCK
+            && let Some(info) = self.catalog().and_then(|catalog| catalog.find(item))
+        {
             self.unblock(info)?;
         }
+        self.replace(slot, current, item)?;
+        // Keep both possible outcomes until the next queue-checked selection. A queued
+        // operation can still be refused when the game drains the queue.
+        workshop.edits.insert(
+            key,
+            SlotEdit {
+                stock: edit.map_or(current, |edit| edit.stock),
+                outgoing: current,
+                submitted: item,
+            },
+        );
+        Ok(if restoring {
+            "Stock restore submitted"
+        } else {
+            "Vehicle part change submitted"
+        })
+    }
+
+    fn replace(&self, slot: u32, current: u32, item: u32) -> Result<(), &'static str> {
         if current != 0 {
             let removed = self.change(REMOVE, current);
             let pending = self.queued(REMOVE_QUEUE, current);
@@ -491,10 +702,11 @@ impl Target {
                 }
             }
         }
-        if self.change(ADD, item)
-            && (self.queued(ADD_QUEUE, item) == Some(true) || self.current(slot) == Some(item))
+        if item == STOCK
+            || (self.change(ADD, item)
+                && (self.queued(ADD_QUEUE, item) == Some(true) || self.current(slot) == Some(item)))
         {
-            return Ok("Vehicle part change submitted");
+            return Ok(());
         }
         if current != 0 && !self.restore_part(slot, current) {
             return Err("The new part was refused and the old part couldn't be restored");
@@ -510,22 +722,48 @@ impl Target {
     }
 }
 
+fn valid_label(label: &str) -> bool {
+    let label = label.trim();
+    !label.is_empty()
+        && !label.eq_ignore_ascii_case("NULL")
+        && !label.starts_with("0x")
+        && !label.starts_with("Mod 0x")
+        && !label.chars().any(char::is_control)
+}
+
 fn is_damage_variant(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
         "wreck",
         "burnt",
         "burned",
+        "burning",
         "charred",
+        "torched",
         "destroyed",
         "damaged",
         "broken",
         "smashed",
         "crushed",
         "shattered",
+        "exploded",
+        "totaled",
+        "derelict",
+        "scorch",
+        "ablaze",
+        "ruined",
+        "scrap",
+        "junk",
+        "debris",
+        "onfire",
+        "on_fire",
     ]
     .iter()
     .any(|bad| name.contains(bad))
+        || name
+            .split(|ch: char| ch == '_' || ch.is_ascii_whitespace())
+            .skip(1)
+            .any(|token| matches!(token, "dmg" | "burn" | "fire" | "flame"))
 }
 
 fn read_slot(host: Host, [a, b]: [u64; 2], slot: u32) -> Option<u32> {
@@ -540,33 +778,43 @@ fn item_slot(host: Host, item: u32) -> Option<u32> {
     unsafe { host.natives().call::<1>(ITEM_SLOT, &[item.into()]) }.map(|[slot]| slot as u32)
 }
 
-pub(crate) fn scan(host: Host, vehicle: Vehicle) -> Result<Garage, &'static str> {
-    Target::open(host, vehicle)?.scan()
-}
-
 pub(crate) fn equipped(host: Host, vehicle: Vehicle, slot: u32) -> Option<u32> {
     read_slot(host, vehicle.cells(), slot)
 }
 
-pub(crate) fn install(
-    host: Host,
-    vehicle: Vehicle,
-    garage: &Garage,
-    slot: u32,
-    item: u32,
-) -> Result<&'static str, &'static str> {
-    if garage.vehicle != vehicle.cells() {
-        return Err("Vehicle changed; scan again");
+impl Workshop {
+    pub(crate) fn reset(&mut self) {
+        self.edits.clear();
     }
-    Target::open(host, vehicle)?.install(garage, slot, item)
+
+    pub(crate) fn scan(&mut self, host: Host, vehicle: Vehicle) -> Result<Garage, &'static str> {
+        let target = Target::open(host, vehicle)?;
+        self.names.get_or_insert_with(|| load_names(host));
+        target.scan(self)
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        host: Host,
+        vehicle: Vehicle,
+        garage: &Garage,
+        slot: u32,
+        item: u32,
+    ) -> Result<&'static str, &'static str> {
+        if garage.vehicle != vehicle.cells() {
+            return Err("Vehicle changed; scan again");
+        }
+        Target::open(host, vehicle)?.install(self, garage, slot, item)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pengvin_kit::prelude::{MOD_CTRL, VK_BACK, VK_DOWN, VK_F, VK_F7, VK_RETURN, VK_UP};
-    use pengvin_test::Title;
-    use std::cell::RefCell;
+    use pengvin_kit::prelude::{Kit, MOD_CTRL, VK_BACK, VK_DOWN, VK_F, VK_F7, VK_RETURN, VK_UP};
+    use pengvin_test::{Builder, Title};
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
 
     const BASE: usize = 0x1000_0000;
     const COMP: usize = 0x3000_0000;
@@ -587,8 +835,17 @@ mod tests {
     const LOCK_BIT: u32 = 5;
     const ID: u32 = 47;
     const KIT: u32 = 0x2F24_9BB7;
-    const MODEL: u64 = 0xD13C_8787_9EDB_AE35;
-    const CAGE: u32 = 0x851E_E07C;
+    const MODEL: u64 = 0x4892_BE1F_9E76_DE37;
+    const FACTORY: u32 = 0x0812_3021;
+    const FACTORY_SLOT: u32 = 0x3077_6262;
+    const OPTIONAL: u32 = 0x51AB_2234;
+    const MODIFIERS: usize = COMP + 0xC000;
+    const CATALOG: usize = COMP + 0xD000;
+    const OFFSETS: usize = COMP + 0xE000;
+    const ITEMS: usize = COMP + 0xF000;
+    const META: usize = COMP + 0x10000;
+    const NOT_SOLD: u32 = 0x8765_4323;
+    const UNREADABLE: u32 = 0x8765_4324;
     const CELLS: [u64; 2] = [0x1122, 0x3344];
     const SPOILER: u32 = 0x8CB8_1681;
     const EXISTING: u32 = 0x1234_5678;
@@ -618,6 +875,10 @@ mod tests {
         extra_slot: bool,
         unlock: Option<Unlock>,
         fail_write: usize,
+        factory_slot: bool,
+        shop: bool,
+        sorted_shop: bool,
+        pool_flag: u32,
     }
 
     thread_local! {
@@ -646,15 +907,56 @@ mod tests {
             }
             let value = match at {
                 a if a == BASE + 0x0ABB_E8C8 => POOL as u64,
-                POOL_FLAG => 0x1FFFF,
+                POOL_FLAG => u64::from(s.pool_flag),
                 a if a == ENTITY + 0x30 => 2,
                 a if a == ENTITY + 0x9C => u64::from(ID),
                 a if a == ENTITY + 0x20 => ARCHETYPE as u64,
                 a if a == ARCHETYPE + 0x60 => MODEL,
                 a if a == COMP + 0x2E0 => u64::from(KIT),
+                a if a == COMP + 0x304 => u64::from(s.factory_slot),
+                a if a == COMP + 0x308 => MODIFIERS as u64,
+                MODIFIERS => (DEFINITION + 0x100) as u64,
+                a if a == DEFINITION + 0x120 => u64::from(FACTORY),
+                a if a == BASE + ITEM_STORE && s.shop => CATALOG as u64,
+                a if a == BASE + ITEM_BASE && s.shop => ITEMS as u64,
+                a if a == CATALOG + 0x14 => 3,
+                a if a == CATALOG + 0x18 => OFFSETS as u64,
+                a if a == CATALOG + 0x20 => u64::from(s.sorted_shop),
+                a if (OFFSETS..OFFSETS + 12).contains(&a) => (a - OFFSETS + 4) as u64 * 16,
+                a if a == ITEMS + 0x40 + 0x19
+                    || a == ITEMS + 0x80 + 0x19
+                    || a == ITEMS + 0xC0 + 0x19 =>
+                {
+                    1
+                }
+                a if a == ITEMS + 0x40 + 0x20 => {
+                    u64::from(if s.sorted_shop { UPGRADE } else { NOT_SOLD })
+                }
+                a if a == ITEMS + 0x80 + 0x20 => {
+                    u64::from(if s.sorted_shop { NOT_SOLD } else { UPGRADE })
+                }
+                a if a == ITEMS + 0xC0 + 0x20 => u64::from(UNREADABLE),
+                a if a == ITEMS + 0x40 + 0x10 => (META + 0x40) as u64,
+                a if a == ITEMS + 0x80 + 0x10 => (META + 0x80) as u64,
+                a if a == ITEMS + 0xC0 + 0x10 => (META + 0xC0) as u64,
+                a if a == META + 0x80 => {
+                    if s.sorted_shop {
+                        1
+                    } else {
+                        1 << 44
+                    }
+                }
+                a if a == META + 0xC0 => {
+                    if s.sorted_shop {
+                        1 << 44
+                    } else {
+                        1
+                    }
+                }
                 CATS => u64::from(SPOILER) | (u64::from(CHASSIS) << 32),
                 PARTS => u64::from(s.parts[0]) | (u64::from(s.parts[1]) << 32),
                 a if a == PARTS + 8 => u64::from(CHASSIS_PART),
+                a if a == PARTS + 16 => u64::from(OPTIONAL),
                 LABEL if len == 8 => u64::from_le_bytes(*b"Burnt\0\0\0"),
                 a if a == DEFINITION + 0x19 => 1,
                 a if a == DEFINITION + 0x6C => u64::from(LOCK_BIT),
@@ -741,6 +1043,7 @@ mod tests {
                     let (count, data) = match *slot as u32 {
                         SPOILER => (2, PARTS),
                         CHASSIS => (1, PARTS + 8),
+                        FACTORY_SLOT if s.factory_slot => (1, PARTS + 16),
                         _ => return false,
                     };
                     // SAFETY: the scan supplies a live pointer to EngineArray.
@@ -755,10 +1058,10 @@ mod tests {
                 (GET_CURRENT, [out, id, slot]) if *id == u64::from(ID) => {
                     // SAFETY: the reader supplies a live pointer to one u32.
                     unsafe {
-                        (*out as *mut u32).write(if *slot == u64::from(SPOILER) {
-                            s.existing
-                        } else {
-                            0
+                        (*out as *mut u32).write(match *slot as u32 {
+                            SPOILER => s.existing,
+                            FACTORY_SLOT if s.factory_slot => FACTORY,
+                            _ => STOCK,
                         })
                     };
                 }
@@ -787,28 +1090,31 @@ mod tests {
         ok
     }
 
-    fn title() -> Title {
+    fn builder() -> Builder {
         STATE.with_borrow_mut(|state| {
             *state = State {
                 cells: CELLS,
                 parts: [UPGRADE, EXISTING],
+                pool_flag: 0x1FFFF,
                 ..State::default()
             };
         });
-        let title = Title::builder()
-            .host(|host| {
-                host.title_base = BASE;
-                host.title_timestamp = TIMESTAMP;
-                host.title_image_size = IMAGE_SIZE;
-                host.memory.read = read_mock;
-                host.memory.write = write_mock;
-                host.memory.call_win64 = call_mock;
-            })
-            .start::<crate::Menyoo>();
+        Title::builder().host(|host| {
+            host.title_base = BASE;
+            host.title_timestamp = TIMESTAMP;
+            host.title_image_size = IMAGE_SIZE;
+            host.memory.read = read_mock;
+            host.memory.write = write_mock;
+            host.memory.call_win64 = call_mock;
+        })
+    }
+
+    fn title() -> Title {
+        let title = builder().start::<crate::Menyoo>();
         title.answer("0xAC7E989CA0303B7A", |args| {
             [match args[0] as u32 {
-                CAGE => ROLL_CAGE.into(),
-                UPGRADE | EXISTING | DAMAGED => SPOILER.into(),
+                FACTORY | OPTIONAL => FACTORY_SLOT.into(),
+                UPGRADE | EXISTING | DAMAGED | NOT_SOLD | UNREADABLE => SPOILER.into(),
                 CHASSIS_PART => CHASSIS.into(),
                 _ => 0,
             }]
@@ -817,7 +1123,15 @@ mod tests {
         title.answer("0xD1F0E9882BD42914", |_| [1]);
         title.answer("VEHICLE::GET_VEHICLE_TYRES_CAN_BURST", |_| [1]);
         title.answer("VEHICLE::GET_VEHICLE_DOOR_LOCK_STATUS", |_| [0]);
-        title.answer("0x5F92584040AFFA8B", |_| [0]);
+        title.answer("0x5F92584040AFFA8B", |args| {
+            [STATE.with_borrow(|s| {
+                if args[2] == u64::from(SPOILER) {
+                    u64::from(s.existing)
+                } else {
+                    0
+                }
+            })]
+        });
         title
     }
 
@@ -837,7 +1151,7 @@ mod tests {
         assert!(draw.texts().contains(&"Spoiler"));
     }
 
-    fn target(host: Host, model: u64) -> Target {
+    fn target(host: Host) -> Target {
         Target {
             host,
             memory: host.memory(),
@@ -845,34 +1159,35 @@ mod tests {
             cells: CELLS,
             id: ID,
             component: COMP,
-            model,
             kit: KIT,
         }
     }
 
     #[test]
-    fn apex_parts_includes_the_comet_cage_only_for_that_model() {
+    fn apex_parts_discovers_factory_slots_without_a_vehicle_exception() {
         let title = title();
+        std::fs::write(
+            title.data_dir().join("names.json"),
+            r#"{"vehicle_mod_items":{"0x30776262":"Accessory Rack","0x08123021":"Factory Rack"}}"#,
+        )
+        .unwrap();
+        STATE.with_borrow_mut(|s| s.factory_slot = true);
         title.run(|| {
             let host = title.host();
-            let comet = target(host, MODEL);
-            let garage = comet.scan().unwrap();
-            let cage = garage.slots.iter().find(|s| s.hash == ROLL_CAGE).unwrap();
-            assert_eq!(cage.parts[0].hash, CAGE);
-            assert!(cage.parts[0].label.contains("Factory"));
-            assert_eq!(STATE.with_borrow(|s| s.freed.clone()), [CATS, PARTS]);
+            let mut workshop = Workshop::default();
+            let vehicle = host.game().player().unwrap().vehicle().unwrap();
+            let garage = workshop.scan(host, vehicle).unwrap();
+            let rack = garage
+                .slots
+                .iter()
+                .find(|s| s.hash == FACTORY_SLOT)
+                .unwrap();
+            assert_eq!(rack.label, "Accessory Rack");
+            assert_eq!(rack.parts[0].label, "Factory Rack");
+            assert!(rack.parts.iter().any(|item| item.hash == OPTIONAL));
             assert_eq!(
-                comet.install(&garage, ROLL_CAGE, CAGE),
-                Ok("Vehicle part change submitted")
-            );
-            assert_eq!(STATE.with_borrow(|s| s.add), CAGE);
-            assert!(
-                target(host, MODEL + 1)
-                    .scan()
-                    .unwrap()
-                    .slots
-                    .iter()
-                    .all(|s| s.hash != ROLL_CAGE)
+                STATE.with_borrow(|s| s.freed.clone()),
+                [CATS, PARTS + 16, PARTS]
             );
         });
     }
@@ -882,33 +1197,30 @@ mod tests {
         let title = title();
         title.run(|| {
             let host = title.host();
-            let car = target(host, MODEL);
+            let car = target(host);
+            let mut workshop = Workshop::default();
             STATE.with_borrow_mut(|s| {
                 s.existing = EXISTING;
                 s.reject = true;
             });
-            let garage = car.scan().unwrap();
+            let garage = car.scan(&workshop).unwrap();
             assert_eq!(
-                car.install(&garage, SPOILER, EXISTING),
+                car.install(&mut workshop, &garage, SPOILER, EXISTING),
                 Ok("Part is already installed")
             );
             assert_eq!(
-                car.install(&garage, SPOILER, UPGRADE),
+                car.install(&mut workshop, &garage, SPOILER, UPGRADE),
                 Err("The game didn't accept that part")
             );
             assert_eq!(STATE.with_borrow(|s| (s.add, s.remove)), (0, 0));
 
             STATE.with_borrow_mut(|s| s.reject = false);
             assert_eq!(
-                car.install(&garage, SPOILER, UPGRADE),
+                car.install(&mut workshop, &garage, SPOILER, UPGRADE),
                 Ok("Vehicle part change submitted")
             );
             assert_eq!(
-                car.install(&garage, ROLL_CAGE, CAGE),
-                Err("Wait for the vehicle's current part changes")
-            );
-            assert_eq!(
-                car.install(&garage, SPOILER, EXISTING),
+                car.install(&mut workshop, &garage, SPOILER, EXISTING),
                 Err("Wait for the vehicle's current part changes")
             );
             assert_eq!(
@@ -916,7 +1228,7 @@ mod tests {
                     kit: KIT + 1,
                     ..car
                 }
-                .install(&garage, SPOILER, UPGRADE),
+                .install(&mut workshop, &garage, SPOILER, UPGRADE),
                 Err("Vehicle or mod kit changed; scan again")
             );
             assert_eq!(
@@ -931,12 +1243,13 @@ mod tests {
         let title = title();
         title.run(|| {
             STATE.with_borrow_mut(|s| s.existing = EXISTING);
-            let car = target(title.host(), MODEL);
-            let garage = car.scan().unwrap();
+            let car = target(title.host());
+            let mut workshop = Workshop::default();
+            let garage = car.scan(&workshop).unwrap();
             for unreadable in [REMOVE_STORAGE + 12, DEFINITION + 0xA0] {
                 STATE.with_borrow_mut(|s| s.unreadable_while_removing = unreadable);
                 assert_eq!(
-                    car.install(&garage, SPOILER, UPGRADE),
+                    car.install(&mut workshop, &garage, SPOILER, UPGRADE),
                     Err("Couldn't confirm removal; kept the old part")
                 );
                 assert_eq!(
@@ -951,7 +1264,7 @@ mod tests {
     fn apex_parts_unlock_restores_bookkeeping_after_write_failure() {
         let title = title();
         title.run(|| {
-            let car = target(title.host(), MODEL);
+            let car = target(title.host());
             let original = Unlock {
                 refs: [LOCK_BIT, 9],
                 count: 2,
@@ -989,7 +1302,7 @@ mod tests {
         let title = title();
         title.run(|| {
             STATE.with_borrow_mut(|s| s.parts = [DAMAGED, UPGRADE]);
-            let garage = target(title.host(), MODEL).scan().unwrap();
+            let garage = target(title.host()).scan(&Workshop::default()).unwrap();
             let spoiler = garage
                 .slots
                 .iter()
@@ -1000,9 +1313,190 @@ mod tests {
                     .parts
                     .iter()
                     .map(|part| part.hash)
-                    .eq([UPGRADE])
+                    .eq([UPGRADE, STOCK])
             );
         });
+    }
+
+    #[test]
+    fn apex_parts_filters_the_shop_mask_and_catalog_damage_names() {
+        let title = title();
+        title.run(|| {
+            let car = target(title.host());
+            let mut workshop = Workshop {
+                names: Some(HashMap::from([(NOT_SOLD, "Mission Spoiler".into())])),
+                ..Workshop::default()
+            };
+            for sorted_shop in [false, true] {
+                for extra in [NOT_SOLD, UNREADABLE] {
+                    STATE.with_borrow_mut(|s| {
+                        s.shop = true;
+                        s.sorted_shop = sorted_shop;
+                        s.parts = [UPGRADE, extra];
+                    });
+                    let garage = car.scan(&workshop).unwrap();
+                    let parts = &garage.slots[0].parts;
+                    assert!(parts.iter().any(|part| part.hash == UPGRADE));
+                    assert_eq!(
+                        parts.iter().any(|part| part.hash == extra),
+                        extra == UNREADABLE
+                    );
+                }
+            }
+            workshop.names = Some(HashMap::from([(UPGRADE, "Spoiler Torched".into())]));
+            let garage = car.scan(&workshop).unwrap();
+            assert!(
+                !garage.slots[0]
+                    .parts
+                    .iter()
+                    .any(|part| part.hash == UPGRADE)
+            );
+        });
+    }
+
+    fn finish_part_change() {
+        STATE.with_borrow_mut(|s| {
+            if s.remove == s.existing {
+                s.existing = STOCK;
+            }
+            if s.add != STOCK {
+                s.existing = s.add;
+            }
+            s.add = 0;
+            s.remove = 0;
+        });
+    }
+
+    #[test]
+    fn apex_parts_restores_the_original_or_empty_slot_after_reopening() {
+        for original in [EXISTING, STOCK] {
+            let title = title();
+            STATE.with_borrow_mut(|s| {
+                s.existing = original;
+                if original == STOCK {
+                    s.parts = [UPGRADE, STOCK];
+                }
+            });
+            open_apex(&title);
+            title.press(VK_UP);
+            title.press(VK_RETURN);
+            if original != STOCK {
+                title.press(VK_DOWN);
+            }
+            title.press(VK_RETURN);
+            assert!(
+                title
+                    .draw()
+                    .texts()
+                    .contains(&"Vehicle part change submitted")
+            );
+            finish_part_change();
+            assert_eq!(STATE.with_borrow(|s| s.existing), UPGRADE);
+
+            title.press(VK_F7);
+            title.press(VK_F7);
+            title.press(VK_UP);
+            title.press(VK_RETURN);
+            title.press(VK_UP);
+            assert!(title.draw().texts().contains(&"Stock / None"));
+            title.press(VK_RETURN);
+            assert!(title.draw().texts().contains(&"Stock restore submitted"));
+            finish_part_change();
+            assert_eq!(STATE.with_borrow(|s| s.existing), original);
+        }
+    }
+
+    #[test]
+    fn apex_parts_does_not_strip_an_untracked_slot() {
+        let title = title();
+        title.run(|| {
+            let car = target(title.host());
+            let mut workshop = Workshop::default();
+            STATE.with_borrow_mut(|s| s.existing = EXISTING);
+            let garage = car.scan(&workshop).unwrap();
+            assert_eq!(
+                car.install(&mut workshop, &garage, SPOILER, STOCK),
+                Ok("Apex Parts hasn't changed this slot")
+            );
+            assert_eq!(
+                STATE.with_borrow(|s| (s.existing, s.remove)),
+                (EXISTING, STOCK)
+            );
+        });
+    }
+
+    #[test]
+    fn saved_vehicle_applies_preset_settings_without_seating_the_player() {
+        use crate::{Menyoo, NativeMod, SPAWN};
+
+        let mod_instance = Rc::new(OnceCell::new());
+        let instance = Rc::clone(&mod_instance);
+        let title = builder().saved("seat_in_spawn", false).start_with(move |host| {
+            let dir = Path::new(host.data_dir()).join("Vehicles");
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, data) in [
+                ("dirt.json", r#"{"name":"Dirt","model_name":"banshee","hash64":"0x4892be1f9e76de37","dirt_level":0.7,"disable_tracker":false}"#),
+                ("tracker.json", r#"{"name":"Tracker","model_name":"banshee","hash64":"0x4892be1f9e76de37","disable_tracker":true}"#),
+            ] {
+                std::fs::write(dir.join(file), data).unwrap();
+            }
+            assert!(instance.set(Menyoo::init(host)?).is_ok());
+            Ok(())
+        });
+        title.world().player.position = [100.0, 200.0, 11.0];
+        title.world().ground = Some(10.0);
+        title.answer("0x6C660BB25792A0F9", |args| {
+            let (y, z) = if args[..2] == CELLS {
+                (206.0f32, 10.3f32)
+            } else {
+                (200.0, 11.0)
+            };
+            [
+                u64::from(100.0f32.to_bits()) | (u64::from(y.to_bits()) << 32),
+                u64::from(z.to_bits()),
+            ]
+        });
+        title.answer("0xD1F0E9882BD42914", |_| [1]);
+        title.answer("0x116EA2F58A73CB9F", |_| []);
+        title.answer("0x5F92584040AFFA8B", |args| {
+            [if args == [CELLS[0], CELLS[1], 0x8C57_0222] {
+                0x8BC8_BE8D
+            } else {
+                0
+            }]
+        });
+        title.answer("0xBAF45734DD937C4E", |_| []);
+        let mod_instance = mod_instance.get().unwrap();
+        let spawn = |index| {
+            STATE.with_borrow_mut(|s| s.pool_flag = 0);
+            mod_instance.menu.lock().unwrap().pending = Some(std::time::Instant::now());
+            title
+                .run(|| mod_instance.dispatch(&mod_instance.catalog.entries[index], true))
+                .unwrap();
+            assert_eq!(
+                title.take_sent(),
+                [(SPAWN.into(), format!("{MODEL} 100 206 10.3 0"))]
+            );
+            STATE.with_borrow_mut(|s| s.pool_flag = 0x1FFFF);
+            mod_instance.menu.lock().unwrap().spawn_result("ok");
+            title.run(|| mod_instance.tick(0, 0.016, true));
+        };
+
+        spawn(0);
+        assert_eq!(
+            title.calls("0x116EA2F58A73CB9F"),
+            [vec![CELLS[0], CELLS[1], u64::from(0.7f32.to_bits())]]
+        );
+        assert!(title.calls("0xBAF45734DD937C4E").is_empty());
+        spawn(1);
+        assert_eq!(
+            title.calls("0xBAF45734DD937C4E"),
+            [
+                vec![CELLS[0], CELLS[1], 0x8BC8_BE8D],
+                vec![CELLS[0], CELLS[1], 0x8C57_0222]
+            ]
+        );
+        assert!(title.calls("0x61E3F9C208A4F29D").is_empty());
     }
 
     #[test]
@@ -1035,7 +1529,7 @@ mod tests {
         title.press(VK_BACK);
         let draw = title.draw();
         assert!(draw.texts().contains(&"Chassis"));
-        assert!(draw.texts().contains(&"4 / 4"));
+        assert!(draw.texts().contains(&"3 / 3"));
         title.press(VK_RETURN);
         assert!(title.draw().texts().contains(&"Part 0x87654321"));
 
@@ -1044,13 +1538,13 @@ mod tests {
         title.press(VK_BACK);
         let draw = title.draw();
         assert!(draw.texts().contains(&"Part 0x87654321"));
-        assert!(draw.texts().contains(&"2 / 2"));
+        assert!(draw.texts().contains(&"2 / 3"));
 
         search(&title, "repair");
         STATE.with_borrow_mut(|s| s.cells[0] += 1);
         title.press(VK_BACK);
         let draw = title.draw();
-        assert!(draw.texts().contains(&"1 / 4"));
+        assert!(draw.texts().contains(&"1 / 3"));
         assert!(draw.texts().contains(&"Rescan"));
         assert!(!draw.texts().contains(&"Part 0x87654321"));
     }

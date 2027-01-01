@@ -49,11 +49,11 @@ Place a waypoint, then press `F6` or select **Teleport to Waypoint**. The traine
 
 Stand on foot and open **Vehicle → Vehicle Spawner**. Browse by class, pick **Special & Saved → All Vehicles**, or use **Search Vehicles...** to search by name or model. Face clear, level ground for road vehicles and leave extra space for aircraft. Spawn boats from shore or a dock facing open water. For trains, stand on a clear straight track and face along the rails. Trailers and rail models do not auto-seat.
 
-To import a Menyoo DX12 vehicle preset, copy its JSON file from `menyooStuff/Vehicles/` into the PengVIn data directory's `Vehicles/` folder. Restart the title and open **Vehicle Spawner → Special & Saved → Saved Vehicles**. With **Seat player in spawned vehicle** enabled and a unique match, imports can apply dirt and invincibility. Road presets can also apply tire protection and tracker preferences. Paint, tuning, and attachments do not transfer.
+To import a Menyoo DX12 vehicle preset, copy its JSON file from `menyooStuff/Vehicles/` into the PengVIn data directory's `Vehicles/` folder. Restart the title and open **Vehicle Spawner → Special & Saved → Saved Vehicles**. A uniquely identified spawn gets its saved dirt and invincibility settings even if automatic seating is off. Road presets can also apply tire protection and request tracker removal. Paint, tuning, and attachments do not transfer.
 
 For an occupied vehicle, use **Repair + Clean Vehicle**, **Refuel**, **Remove Tracker**, **Toggle Door Locks**, or **Flip Vehicle Upright**. **Set License Plate...** accepts six letters or digits.
 
-**Vehicle → Apex Parts** lists individual parts for the car you're in, including roll cages, spoilers, bumpers, and performance parts where supported. Pick a slot, then select a part. The '88 Pfister Comet also lists its factory High-Street Roll Cage #9, even if the regular shop doesn't sell it. Apex Parts requires title build `1.0.2.1`.
+**Vehicle → Apex Parts** lists compatible parts for the occupied vehicle's current kit. Pick a slot, then select a part. Use **Stock / None** to restore what was fitted before this trainer first changed the slot, including an empty slot. That history lasts for the current story session. An optional DX12 `names.json` in the PengVIn data directory adds part and slot names. Apex Parts requires title build `1.0.2.1`.
 
 ## Weapons and loadouts
 

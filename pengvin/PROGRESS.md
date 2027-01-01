@@ -4,14 +4,15 @@ This page tracks the active port. The [archived Nightly notes](../docs/archive/p
 
 ## Current target
 
-Test release `4.3.2-pengvin.48` targets GTA VI title build `1.0.2.1` on Linux x86-64 with PengVIn mod ABI `1.9`.
+Test release `4.3.2-pengvin.49` targets GTA VI title build `1.0.2.1` on Linux x86-64 with PengVIn mod ABI `1.9`.
 
 ## Recent source changes
 
-- **Vehicle → Apex Parts** installs individual parts on the occupied vehicle, including the '88 Pfister Comet's factory roll cage.
+- **Vehicle → Apex Parts** discovers compatible slots and parts on the occupied vehicle and can restore a slot to its pre-edit state.
 - **All Buffs** keeps Health, Stamina, and Focus boosted until you turn it off, die, load a save, or switch characters. It doesn't consume inventory items or show a game popup.
 - **Search...** on the main menu and `Ctrl+F` find menu options and jump to the original row without running it. Search includes fixed commands on list pages, preserves the previous selection on Back, and shows action feedback while results are open.
-- Spawn seating checks that the tracked vehicle still exists. Pending ground teleports cancel if the player enters, leaves, or switches vehicles. An abandoned temporary file no longer blocks favourites saves.
+- Saved Vehicles applies supported preset settings even when automatic seating is off. Spawn seating checks that the tracked vehicle still exists.
+- Pending ground teleports cancel if the player enters, leaves, or switches vehicles. An abandoned temporary file no longer blocks favourites saves.
 - Periodic hunger and core refills no longer zero metabolism field `0x374`. The one-shot reset is unchanged. Its effect on body height still needs an in-game check.
 - Cash receipts report the observed balance change. A partial deposit waits only for the accepted amount, and a completed transaction cannot settle twice. Cash page balance reads run about four times a second between explicit refreshes.
 - Invalid profile tiers and relationship points are rejected, as are non-finite move rates and time scales. A macro with `repeat 0` does not run.

@@ -1608,9 +1608,10 @@ impl Menyoo {
         let (target, heading) = placement.target(game, self.host.natives(), player, vehicle)?;
         {
             let road = placement == Placement::Road;
-            let seat_player = placement.can_seat();
-            let identify =
-                self.seat_in_spawn.get() && (seat_player || entry.options.has_settings(road));
+            let seat_player = self.seat_in_spawn.get() && placement.can_seat();
+            let identify = seat_player
+                || entry.options.has_settings(road)
+                || (road && entry.options.disable_tracker == Some(true));
             let snapshot = identify
                 .then(|| spawn_seat::Snapshot::take(self.host, player, vehicle.key, target))
                 .flatten();
@@ -1645,7 +1646,12 @@ impl Menyoo {
         }
     }
 
-    fn update_apex_parts(&self, vehicle: Result<Vehicle, &'static str>, request: Option<Request>) {
+    fn update_apex_parts(
+        &self,
+        workshop: &mut vehicle_parts::Workshop,
+        vehicle: Result<Vehicle, &'static str>,
+        request: Option<Request>,
+    ) {
         let mut menu = self.menu.lock().unwrap();
         if !menu.open || !menu.page.is_apex() {
             return;
@@ -1678,7 +1684,7 @@ impl Menyoo {
                 ..ApexPartsMenu::default()
             };
             drop(menu);
-            let garage = vehicle_parts::scan(self.host, vehicle);
+            let garage = workshop.scan(self.host, vehicle);
             let mut menu = self.menu.lock().unwrap();
             if !menu.open || menu.page != Page::ApexParts || menu.apex.vehicle != identity {
                 return;
@@ -1716,7 +1722,8 @@ impl Menyoo {
         let page = menu.page;
         drop(menu);
         let status = install.map(|(garage, part)| {
-            vehicle_parts::install(self.host, vehicle, &garage, slot_hash, part)
+            workshop
+                .install(self.host, vehicle, &garage, slot_hash, part)
                 .unwrap_or_else(|message| message)
         });
         let equipped = vehicle_parts::equipped(self.host, vehicle, slot_hash);
@@ -1991,6 +1998,9 @@ impl NativeMod for Menyoo {
         }
         let mut runner = self.runner.lock().unwrap();
         let mut trainer = self.trainer.lock().unwrap();
+        if !player_ready {
+            trainer.apex.reset();
+        }
         match request {
             Some(Request::RunScript(index)) => {
                 trainer.cancel_macro_travel(self.host.natives());
@@ -2089,24 +2099,31 @@ impl NativeMod for Menyoo {
                         "The game refused one or more vehicle preset settings",
                     );
                 }
-                if seat_player {
-                    spawn.seat(self.host, player)?;
+                let status = if seat_player {
+                    spawn
+                        .seat(self.host, player)
+                        .map_or_else(|why| why, |()| "Driver seat requested")
+                } else {
+                    "Spawned"
+                };
+                let mut status = status.to_owned();
+                if options.has_settings(road) {
+                    status.push_str(if applied {
+                        "; preset settings applied"
+                    } else {
+                        "; some preset settings were refused"
+                    });
                 }
-                Ok(match (seat_player, road, applied) {
-                    (true, true, _) if options.disable_tracker != Some(false) => {
-                        trainer.spawned_tracker(natives, vehicle)
-                    }
-                    (true, _, false) => "Driver seat requested; some preset settings were refused",
-                    (true, true, true) => "Driver seat requested; preset keeps its tracker",
-                    (true, false, true) => "Driver seat requested",
-                    (false, _, true) => "Spawned; preset settings applied",
-                    (false, _, false) => "Spawned; some preset settings were refused",
-                })
+                if road && options.disable_tracker.unwrap_or(seat_player) {
+                    status.push_str("; ");
+                    status.push_str(trainer.spawned_tracker(natives, vehicle));
+                }
+                Ok(status)
             })();
             self.menu
                 .lock()
                 .unwrap()
-                .report(result.unwrap_or_else(|why| why));
+                .report(result.unwrap_or_else(str::to_owned));
         }
         if let Some((source, result)) = trainer.poll_travel(natives, game, player, dt) {
             self.menu.lock().unwrap().status = match (source, result) {
@@ -2317,7 +2334,7 @@ impl NativeMod for Menyoo {
             } else {
                 Err("Wait until story mode is ready")
             };
-            self.update_apex_parts(vehicle, request);
+            self.update_apex_parts(&mut trainer.apex, vehicle, request);
         }
         if open_page == Some(Page::WorldTime) {
             let frozen = ready
