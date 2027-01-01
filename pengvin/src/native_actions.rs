@@ -47,54 +47,29 @@ pub fn heal_and_refill(natives: Natives, player: Player) -> Result<&'static str,
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(usize)]
-pub(crate) enum Buff {
-    Health,
-    Stamina,
-    Focus,
+pub(crate) enum BuffApplication {
+    Complete,
+    Partial,
+    Failed,
 }
 
-impl Buff {
-    pub(crate) const ALL: [Self; 3] = [Self::Health, Self::Stamina, Self::Focus];
-
-    fn native(self) -> u64 {
-        match self {
-            Self::Health => 0xB47A_FE1F_79A7_F3AB,
-            Self::Stamina => 0x5C73_00FD_B87C_96D6,
-            Self::Focus => 0x2156_8C71_16B0_B85B,
-        }
+pub(crate) fn apply_all_buffs(natives: Natives, player: Player) -> BuffApplication {
+    let [a, b] = player.cells();
+    let args = [a, b, 1, 1];
+    let mut applied = 0;
+    for hash in [
+        0xB47A_FE1F_79A7_F3AB, // Health
+        0x5C73_00FD_B87C_96D6, // Stamina
+        0x2156_8C71_16B0_B85B, // Focus
+    ] {
+        // SAFETY: each boost native takes the live ped cells, an active BOOL and a silent BOOL.
+        applied += u8::from(unsafe { natives.call_void(hash, &args) });
     }
-}
-
-pub(crate) fn set_buff_cells(natives: Natives, [a, b]: [u64; 2], buff: Buff, active: bool) -> bool {
-    // SAFETY: the three 1.0.2.1 PLAYER boost natives take the live ped cells, an active
-    // BOOL and a silent BOOL. Keep the game's notification silent; the trainer reports it.
-    unsafe { natives.call_void(buff.native(), &[a, b, active.into(), 1]) }
-}
-
-pub(crate) fn set_all_buffs(natives: Natives, player: Player, active: bool) -> bool {
-    set_all_buff_cells(natives, player.cells(), active)
-}
-
-pub(crate) fn set_all_buff_cells(natives: Natives, cells: [u64; 2], active: bool) -> bool {
-    let mut changed = [false; 3];
-    let mut ok = true;
-    for buff in Buff::ALL {
-        if set_buff_cells(natives, cells, buff, active) {
-            changed[buff as usize] = true;
-        } else {
-            ok = false;
-        }
+    match applied {
+        0 => BuffApplication::Failed,
+        3 => BuffApplication::Complete,
+        _ => BuffApplication::Partial,
     }
-    if !ok {
-        for buff in Buff::ALL {
-            if changed[buff as usize] {
-                let _ = set_buff_cells(natives, cells, buff, !active);
-            }
-        }
-    }
-    ok
 }
 
 pub fn refill_stamina(natives: Natives, player: Player) -> bool {

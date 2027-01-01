@@ -2,7 +2,7 @@
 
 [package]
 name = "menyoo-pengvin"
-version = "4.3.2-pengvin.46"
+version = "4.3.2-pengvin.48"
 edition = "2024"
 rust-version = "1.89"
 license-file = "../LICENSE"

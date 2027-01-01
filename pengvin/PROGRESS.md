@@ -4,10 +4,12 @@ This page tracks the active port. The [archived Nightly notes](../docs/archive/p
 
 ## Current target
 
-Release `4.3.2-pengvin.46` targets GTA VI title build `1.0.2.1` on Linux x86-64 with PengVIn mod ABI `1.9`. This release has automated coverage; the Nightly checks below still need an in-game run.
+Test release `4.3.2-pengvin.48` targets GTA VI title build `1.0.2.1` on Linux x86-64 with PengVIn mod ABI `1.9`.
 
 ## Recent source changes
 
+- **Vehicle → Apex Parts** installs individual parts on the occupied vehicle, including the '88 Pfister Comet's factory roll cage.
+- **All Buffs** keeps Health, Stamina, and Focus boosted until you turn it off, die, load a save, or switch characters. It doesn't consume inventory items or show a game popup.
 - **Search...** on the main menu and `Ctrl+F` find menu options and jump to the original row without running it. Search includes fixed commands on list pages, preserves the previous selection on Back, and shows action feedback while results are open.
 - Spawn seating checks that the tracked vehicle still exists. Pending ground teleports cancel if the player enters, leaves, or switches vehicles. An abandoned temporary file no longer blocks favourites saves.
 - Periodic hunger and core refills no longer zero metabolism field `0x374`. The one-shot reset is unchanged. Its effect on body height still needs an in-game check.

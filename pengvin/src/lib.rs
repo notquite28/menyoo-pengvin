@@ -12,8 +12,10 @@ mod relationship;
 mod spawn_position;
 mod spawn_seat;
 mod stock_stats;
+mod title_memory;
 mod travel;
 mod vehicle_ops;
+mod vehicle_parts;
 mod waypoints;
 mod weapon_ops;
 mod world_ops;
@@ -168,6 +170,8 @@ enum Page {
     CriminalProfile,
     Wanted,
     Vehicle,
+    ApexParts,
+    ApexSlot(usize),
     Spawner,
     SpawnerSearch,
     SpawnerFolders,
@@ -455,9 +459,15 @@ enum Request {
     SaveLocation,
     SaveWaypoint,
     DeleteLocation(usize),
+    RescanApexParts,
+    InstallApexPart { slot: u32, part: u32 },
 }
 
 impl Page {
+    fn is_apex(self) -> bool {
+        matches!(self, Self::ApexParts | Self::ApexSlot(_))
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Main => "Main Menu",
@@ -474,6 +484,8 @@ impl Page {
             Self::CriminalProfile => "Criminal Profile & Karma",
             Self::Wanted => "Set Wanted Level",
             Self::Vehicle => "Vehicle",
+            Self::ApexParts => "Apex Parts",
+            Self::ApexSlot(_) => "Slot Parts",
             Self::Spawner => "Vehicle Spawner",
             Self::SpawnerSearch => "Vehicle Search",
             Self::SpawnerFolders => "Vehicle Categories",
@@ -520,6 +532,7 @@ impl Page {
             "Criminal Profile & Karma" => Self::CriminalProfile,
             "Set Wanted Level" => Self::Wanted,
             "Vehicle" => Self::Vehicle,
+            "Apex Parts" => Self::ApexParts,
             "Vehicle Spawner" => Self::Spawner,
             "Vehicle Search" => Self::SpawnerSearch,
             "Vehicle Categories" => Self::SpawnerFolders,
@@ -691,7 +704,10 @@ impl Page {
                     Item::Prompt(PromptKind::LicensePlate),
                 ),
                 ("Refuel", Do(RefuelVehicle)),
+                ("Apex Parts", Open(Self::ApexParts)),
             ],
+            Self::ApexParts => &[("Rescan", Item::Request(Request::RescanApexParts))],
+            Self::ApexSlot(_) => &[],
             Self::Teleport => &[
                 ("Teleport to Waypoint", Do(Waypoint)),
                 ("Forward (+5m)", Do(TeleportForward)),
@@ -835,6 +851,27 @@ struct Favorite {
     label: &'static str,
 }
 
+struct ApexSelection {
+    vehicle: [u64; 2],
+    slot: u32,
+    part: Option<u32>,
+}
+
+#[derive(Default)]
+struct ApexPartsMenu {
+    vehicle: Option<Result<[u64; 2], &'static str>>,
+    garage: Option<Arc<vehicle_parts::Garage>>,
+    equipped: Option<u32>,
+    restore: Option<ApexSelection>,
+}
+
+#[derive(Default)]
+struct SearchOrigin {
+    page: Page,
+    row: usize,
+    apex: Option<ApexSelection>,
+}
+
 #[derive(Default)]
 struct Menu {
     open: bool,
@@ -851,9 +888,10 @@ struct Menu {
     favorites: Vec<Favorite>,
     favorites_load_failed: bool,
     menu_matches: Vec<MenuSearchHit>,
-    search_origin: (Page, usize),
+    search_origin: SearchOrigin,
     spawner_filter: SpawnerFilter,
     vehicle_matches: Vec<usize>,
+    apex: ApexPartsMenu,
     weapons: Vec<weapon_ops::Weapon>,
     owned_weapons: Vec<weapon_ops::Weapon>,
     attachments: Vec<weapon_ops::Attachment>,
@@ -869,6 +907,7 @@ struct Menu {
     invisible: Option<bool>,
     stamina: Option<bool>,
     focus_infinite: bool,
+    all_buffs: bool,
     unlimited_breath: Option<bool>,
     clock_frozen: Option<bool>,
     paused: bool,
@@ -977,6 +1016,7 @@ impl Menu {
             Action::Invisibility => self.invisible,
             Action::InfiniteStamina => self.stamina,
             Action::InfiniteFocus => Some(self.focus_infinite),
+            Action::AllBuffs => Some(self.all_buffs),
             Action::UnlimitedBreath => self.unlimited_breath,
             Action::DisableHunger => Some(self.disable_hunger),
             Action::ToggleBulletTime => Some(self.bullet_time),
@@ -998,6 +1038,13 @@ impl Menu {
 
     fn close(&mut self, host: Host) {
         self.open = false;
+        if matches!(self.page, Page::ApexSlot(_)) {
+            self.visit(Page::ApexParts);
+        }
+        if self.page == Page::ApexParts {
+            self.apex = ApexPartsMenu::default();
+            self.status.clear();
+        }
         self.queued = None;
         self.pad_previous = 0;
         self.prompt = None;
@@ -1076,7 +1123,19 @@ impl Menu {
                     return;
                 }
                 if self.page != Page::Search {
-                    self.search_origin = (self.page, self.selected);
+                    self.search_origin = if self.page.is_apex() {
+                        SearchOrigin {
+                            page: Page::ApexParts,
+                            row: 0,
+                            apex: self.apex_selection(),
+                        }
+                    } else {
+                        SearchOrigin {
+                            page: self.page,
+                            row: self.selected,
+                            apex: None,
+                        }
+                    };
                 }
                 self.menu_matches.clear();
                 collect_menu_matches(Page::Main, query, &mut self.menu_matches);
@@ -1087,8 +1146,81 @@ impl Menu {
     }
 
     fn visit(&mut self, page: Page) {
+        if self.page.is_apex() && self.page != page {
+            if matches!(
+                self.queued,
+                Some(Request::RescanApexParts | Request::InstallApexPart { .. })
+            ) {
+                self.queued = None;
+            }
+            if page.is_apex() {
+                self.apex.equipped = None;
+            } else {
+                self.apex = ApexPartsMenu::default();
+            }
+        }
+        if page.is_apex() && !self.page.is_apex() {
+            self.status.clear();
+        }
         self.page = page;
         self.selected = 0;
+    }
+
+    fn apex_slots(&self) -> &[vehicle_parts::Slot] {
+        self.apex.garage.as_ref().map_or(&[], |garage| &garage.slots)
+    }
+
+    fn apex_slot(&self) -> Option<&vehicle_parts::Slot> {
+        match self.page {
+            Page::ApexSlot(index) => self.apex_slots().get(index),
+            _ => None,
+        }
+    }
+
+    fn apex_selection(&self) -> Option<ApexSelection> {
+        let garage = self.apex.garage.as_ref()?;
+        let (slot, part) = match self.page {
+            Page::ApexParts => (
+                garage
+                    .slots
+                    .get(self.selected.checked_sub(self.page.rows().len())?)?,
+                None,
+            ),
+            Page::ApexSlot(index) => {
+                let slot = garage.slots.get(index)?;
+                (slot, slot.parts.get(self.selected).map(|part| part.hash))
+            }
+            _ => return None,
+        };
+        Some(ApexSelection {
+            vehicle: garage.vehicle,
+            slot: slot.hash,
+            part,
+        })
+    }
+
+    fn restore_apex_selection(&mut self, selection: ApexSelection, garage: &vehicle_parts::Garage) {
+        if selection.vehicle != garage.vehicle {
+            return;
+        }
+        let Some(index) = garage
+            .slots
+            .iter()
+            .position(|slot| slot.hash == selection.slot)
+        else {
+            return;
+        };
+        if let Some(part) = selection.part {
+            self.visit(Page::ApexSlot(index));
+            self.selected = garage.slots[index]
+                .parts
+                .iter()
+                .position(|item| item.hash == part)
+                .unwrap_or(0);
+            self.status.clear();
+        } else {
+            self.selected = Page::ApexParts.rows().len() + index;
+        }
     }
 
     fn back_to(&mut self, parent: Page) {
@@ -1105,6 +1237,8 @@ impl Menu {
 
     fn count(&self, catalog: &VehicleCatalog, scripts: usize) -> usize {
         let list_count = match self.page {
+            Page::ApexParts => self.apex_slots().len(),
+            Page::ApexSlot(_) => self.apex_slot().map_or(1, |slot| slot.parts.len().max(1)),
             Page::Spawner => catalog.list(self.spawner_filter).len(),
             Page::SpawnerSearch => self.vehicle_matches.len().max(1),
             Page::Search => self.menu_matches.len(),
@@ -1137,6 +1271,11 @@ impl Menu {
             VK_ESCAPE if !repeat => self.open = false,
             VK_BACK if !repeat => match self.page {
                 Page::Main => self.open = false,
+                Page::ApexParts => self.back_to(Page::Vehicle),
+                Page::ApexSlot(index) => {
+                    self.visit(Page::ApexParts);
+                    self.selected = Page::ApexParts.rows().len() + index;
+                }
                 Page::Spawner => {
                     self.back_to(self.spawner_parent.unwrap_or(Page::SpawnerFolders));
                 }
@@ -1147,9 +1286,10 @@ impl Menu {
                 }
                 Page::Favourites => self.visit(Page::Main),
                 Page::Search => {
-                    let (page, selected) = self.search_origin;
-                    self.page = page;
-                    self.selected = selected;
+                    let origin = std::mem::take(&mut self.search_origin);
+                    self.visit(origin.page);
+                    self.selected = origin.row;
+                    self.apex.restore = origin.apex;
                     self.clamp_selection(catalog, scripts);
                 }
                 Page::SpawnerCars
@@ -1212,6 +1352,20 @@ impl Menu {
         }
         let index = self.selected - rows.len();
         match self.page {
+            Page::ApexParts if self.apex_slots().get(index).is_some() => {
+                self.status.clear();
+                self.visit(Page::ApexSlot(index));
+            }
+            Page::ApexSlot(_) => {
+                if let Some(slot) = self.apex_slot()
+                    && let Some(part) = slot.parts.get(index)
+                {
+                    self.queued = Some(Request::InstallApexPart {
+                        slot: slot.hash,
+                        part: part.hash,
+                    });
+                }
+            }
             Page::Spawner if self.pending.is_none() => {
                 if let Some(index) = catalog.list(self.spawner_filter).entry_index(index) {
                     self.queued = Some(Request::Spawn(index));
@@ -1488,6 +1642,90 @@ impl Menyoo {
             menu.close(self.host);
         } else if menu.prompt.is_some() {
             self.host.input_ext().set_want_text(true);
+        }
+    }
+
+    fn update_apex_parts(&self, vehicle: Result<Vehicle, &'static str>, request: Option<Request>) {
+        let mut menu = self.menu.lock().unwrap();
+        if !menu.open || !menu.page.is_apex() {
+            return;
+        }
+
+        let rescan = matches!(request, Some(Request::RescanApexParts));
+        let vehicle = match vehicle {
+            Ok(vehicle) => vehicle,
+            Err(message) => {
+                let unavailable = Some(Err(message));
+                if menu.apex.vehicle != unavailable || rescan {
+                    menu.visit(Page::ApexParts);
+                    menu.apex = ApexPartsMenu {
+                        vehicle: unavailable,
+                        ..ApexPartsMenu::default()
+                    };
+                    menu.status = message.into();
+                }
+                return;
+            }
+        };
+
+        let identity = Some(Ok(vehicle.cells()));
+        if menu.apex.vehicle != identity || rescan {
+            let changed = matches!(menu.apex.vehicle, Some(Ok(_))) && menu.apex.vehicle != identity;
+            let restore = menu.apex.restore.take();
+            menu.visit(Page::ApexParts);
+            menu.apex = ApexPartsMenu {
+                vehicle: identity,
+                ..ApexPartsMenu::default()
+            };
+            drop(menu);
+            let garage = vehicle_parts::scan(self.host, vehicle);
+            let mut menu = self.menu.lock().unwrap();
+            if !menu.open || menu.page != Page::ApexParts || menu.apex.vehicle != identity {
+                return;
+            }
+            match garage {
+                Ok(garage) => {
+                    menu.status = if garage.slots.is_empty() {
+                        "No Apex slots for this vehicle"
+                    } else if changed {
+                        "Vehicle changed. Select a slot again"
+                    } else {
+                        "Select a slot to view its parts"
+                    }
+                    .into();
+                    if let Some(selection) = restore {
+                        menu.restore_apex_selection(selection, &garage);
+                    }
+                    menu.apex.garage = Some(Arc::new(garage));
+                }
+                Err(message) => menu.status = message.into(),
+            }
+            // Do not replay an old selection against the replacement vehicle.
+            return;
+        }
+
+        let Some(slot_hash) = menu.apex_slot().map(|slot| slot.hash) else {
+            return;
+        };
+        let install = match request {
+            Some(Request::InstallApexPart { slot, part }) if slot == slot_hash => {
+                menu.apex.garage.as_ref().map(|garage| (Arc::clone(garage), part))
+            }
+            _ => None,
+        };
+        let page = menu.page;
+        drop(menu);
+        let status = install.map(|(garage, part)| {
+            vehicle_parts::install(self.host, vehicle, &garage, slot_hash, part)
+                .unwrap_or_else(|message| message)
+        });
+        let equipped = vehicle_parts::equipped(self.host, vehicle, slot_hash);
+        let mut menu = self.menu.lock().unwrap();
+        if menu.open && menu.page == page && menu.apex.vehicle == identity {
+            if let Some(status) = status {
+                menu.status = status.into();
+            }
+            menu.apex.equipped = equipped;
         }
     }
 
@@ -1777,6 +2015,7 @@ impl NativeMod for Menyoo {
             || seat.is_some()
             || weapon_ops::pending()
             || matches!(request, Some(Request::Action(_) | Request::SaveLocation))
+            || open_page.is_some_and(Page::is_apex)
             || matches!(
                 open_page,
                 Some(
@@ -1809,6 +2048,12 @@ impl NativeMod for Menyoo {
             .then(|| game.player())
             .flatten()
             .filter(|ped| !ped.is_dead());
+        let buffs_were_on = trainer.all_buffs();
+        // Don't carry buffs into a new story session or onto a different or dead ped.
+        // A screen fade alone just suspends refreshes.
+        if buffs_were_on && (!player_ready || ready) {
+            trainer.retain_buffs_for(player);
+        }
         let natives = self.host.natives();
         if let Some(status) = trainer.poll_wanted(player, dt) {
             self.menu.lock().unwrap().status = status;
@@ -1999,8 +2244,11 @@ impl NativeMod for Menyoo {
         {
             self.menu.lock().unwrap().status = error.into();
         }
-        if open_page == Some(Page::World) {
-            self.menu.lock().unwrap().paused = trainer.paused();
+        let all_buffs = trainer.all_buffs();
+        if all_buffs != buffs_were_on || open_page == Some(Page::World) {
+            let mut menu = self.menu.lock().unwrap();
+            menu.all_buffs = all_buffs;
+            menu.paused = trainer.paused();
         }
         // Skip player writes while the title is loading or switching characters.
         if ready {
@@ -2059,6 +2307,17 @@ impl NativeMod for Menyoo {
             let mut menu = self.menu.lock().unwrap();
             menu.tires = tires;
             menu.locked = locked;
+        }
+        if open_page.is_some_and(Page::is_apex) {
+            let vehicle = if ready {
+                player
+                    .and_then(|ped| ped.vehicle())
+                    .filter(|vehicle| vehicle.exists())
+                    .ok_or("Get in a vehicle first")
+            } else {
+                Err("Wait until story mode is ready")
+            };
+            self.update_apex_parts(vehicle, request);
         }
         if open_page == Some(Page::WorldTime) {
             let frozen = ready
@@ -2232,6 +2491,7 @@ impl NativeMod for Menyoo {
         let footer_h = 64.0 * scale;
         let first = (menu.selected / ROWS) * ROWS;
         let options = menu.page.rows();
+        let apex_slot = menu.apex_slot();
         let spawner = (menu.page == Page::Spawner).then(|| self.catalog.list(menu.spawner_filter));
         let count = spawner.as_ref().map_or_else(
             || menu.count(&self.catalog, self.scripts.len()),
@@ -2346,7 +2606,7 @@ impl NativeMod for Menyoo {
         text(
             left,
             y + 34.0 * scale,
-            menu.page.title(),
+            apex_slot.map_or_else(|| menu.page.title(), |slot| slot.label.as_str()),
             0.78,
             [0.86, 0.91, 1.0, 1.0],
             0,
@@ -2394,6 +2654,10 @@ impl NativeMod for Menyoo {
             } else {
                 let index = index - options.len();
                 match menu.page {
+                    Page::ApexParts => menu.apex_slots()[index].label.as_str(),
+                    Page::ApexSlot(_) => apex_slot
+                        .and_then(|slot| slot.parts.get(index))
+                        .map_or("No parts available", |part| part.label.as_str()),
                     Page::SpawnerSearch => menu
                         .vehicle_matches
                         .get(index)
@@ -2466,6 +2730,10 @@ impl NativeMod for Menyoo {
                 );
             }
             let label_x = left + if selected { 5.0 * scale } else { 0.0 };
+            let apex_slot_row = menu.page == Page::ApexParts && index >= options.len();
+            let equipped = apex_slot
+                .and_then(|slot| slot.parts.get(index))
+                .is_some_and(|part| menu.apex.equipped == Some(part.hash));
             if let Some(hit) = search_hit {
                 let context = hit.page.title();
                 let right = x + width - 18.0 * scale;
@@ -2473,15 +2741,20 @@ impl NativeMod for Menyoo {
                     - 12.0 * scale;
                 text(right, top + 7.0 * scale, context, 0.72, text_muted, 2);
                 screen.push_clip(label_x, top, label_width.max(0.0), row_h);
+            } else if apex_slot_row || equipped {
+                let reserved = if equipped { 104.0 } else { 36.0 };
+                let label_width = x + width - label_x - reserved * scale;
+                screen.push_clip(label_x, top, label_width.max(0.0), row_h);
             }
             text(label_x, top + 6.0 * scale, label, 0.95, text_main, 0);
-            if search_hit.is_some() {
+            if search_hit.is_some() || apex_slot_row || equipped {
                 screen.pop_clip();
             }
-            let right_arrow = matches!(
-                options.get(index),
-                Some((_, Item::Page(_) | Item::SpawnerFilter(_)))
-            );
+            let right_arrow = apex_slot_row
+                || matches!(
+                    options.get(index),
+                    Some((_, Item::Page(_) | Item::SpawnerFilter(_)))
+                );
             if right_arrow {
                 text(
                     x + width - 17.0 * scale,
@@ -2504,26 +2777,30 @@ impl NativeMod for Menyoo {
                     2,
                 );
             }
-            if let Some(value) = options
-                .get(index)
-                .and_then(|(_, item)| menu.toggle_indicator(*item))
-            {
-                let (word, fill) = match value {
-                    Some(true) => ("ON", badge_on),
-                    Some(false) => ("OFF", badge_off),
-                    None => ("?", badge_unknown),
-                };
-                let badge = x + width - 64.0 * scale;
+            let badge = if equipped {
+                Some(("Equipped", badge_on, 80.0))
+            } else {
+                options
+                    .get(index)
+                    .and_then(|(_, item)| menu.toggle_indicator(*item))
+                    .map(|value| match value {
+                        Some(true) => ("ON", badge_on, 48.0),
+                        Some(false) => ("OFF", badge_off, 48.0),
+                        None => ("?", badge_unknown, 48.0),
+                    })
+            };
+            if let Some((word, fill, badge_width)) = badge {
+                let badge = x + width - (badge_width + 16.0) * scale;
                 screen.rect(
                     badge,
                     top + 4.0 * scale,
-                    48.0 * scale,
+                    badge_width * scale,
                     20.0 * scale,
                     fill,
                     10.0 * scale,
                 );
                 text(
-                    badge + 24.0 * scale,
+                    badge + badge_width * 0.5 * scale,
                     top + 7.0 * scale,
                     word,
                     0.68,
@@ -2562,6 +2839,10 @@ impl NativeMod for Menyoo {
                 "Enter/A: Apply  Back: Erase  Esc/B: Cancel"
             } else if menu.page == Page::Search {
                 "Enter/A: Go to option  Ctrl+F: New search  Back/B: Back"
+            } else if matches!(menu.page, Page::ApexSlot(_)) {
+                "Enter/A: Install  Back/B: Slots  Esc: Close"
+            } else if menu.page == Page::ApexParts {
+                "Enter/A: Select  Back/B: Vehicle  Esc: Close"
             } else {
                 "Enter: Select  L/R: Change  Tab: Pin  Back: Back  Esc: Close"
             },
@@ -3617,43 +3898,175 @@ mod tests {
         );
     }
 
-    #[test]
-    fn all_buffs_applies_a_timed_buff_and_expires_through_the_menu() {
-        let title = Title::start::<Menyoo>();
+    const BUFF_NATIVES: [&str; 3] = [
+        "0xB47AFE1F79A7F3AB",
+        "0x5C7300FDB87C96D6",
+        "0x21568C7116B0B85B",
+    ];
+
+    fn open_all_buffs(title: &Title) {
         title.answer("0x376D4AEC811ACEE7", |_| [0]);
-        title.answer("0xB47AFE1F79A7F3AB", |_| []);
-        title.answer("0x5C7300FDB87C96D6", |_| []);
-        title.answer("0x21568C7116B0B85B", |_| []);
-        for vk in [
-            VK_F7, VK_DOWN, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN, VK_DOWN, VK_RETURN,
-        ] {
-            title.press(vk);
+        for native in BUFF_NATIVES {
+            title.answer(native, |args| {
+                let [a, b] = pengvin_test::PLAYER;
+                assert_eq!(args, [a, b, 1, 1]);
+                []
+            });
         }
-        for _ in 0..6 {
-            title.press(VK_DOWN);
-        }
+        title.press(VK_F7);
+        search_menu(title, "all buffs");
+        title.press(VK_RETURN);
         assert!(title.draw().texts().contains(&"All Buffs"));
+    }
+
+    fn assert_all_buffs_badge(title: &Title, badge: &str) {
+        let draw = title.draw();
+        let texts = draw.texts();
+        assert!(
+            texts.windows(2).any(|pair| pair == ["All Buffs", badge]),
+            "expected All Buffs with badge {badge}: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn all_buffs_refresh_past_the_old_timeout_until_toggled_off() {
+        let title = Title::start::<Menyoo>();
+        open_all_buffs(&title);
+        let writes = || BUFF_NATIVES.map(|native| title.calls(native).len());
+
         title.press(VK_RETURN);
-        assert!(title.draw().texts().contains(&"All buffs active"));
-        title.press(VK_RETURN);
-        assert!(title.draw().texts().contains(&"All buffs active"));
-        let [a, b] = pengvin_test::PLAYER;
-        let call = |on| vec![a, b, u64::from(on), 1];
-        for native in [
-            "0xB47AFE1F79A7F3AB",
-            "0x5C7300FDB87C96D6",
-            "0x21568C7116B0B85B",
-        ] {
-            assert_eq!(title.calls(native), [call(true), call(true)]);
-        }
+        assert!(title.draw().texts().contains(&"All buffs on"));
+        assert!(writes().into_iter().all(|count| count > 0));
+        title.press(VK_F7);
         title.wait(61_000);
-        for native in [
-            "0xB47AFE1F79A7F3AB",
-            "0x5C7300FDB87C96D6",
-            "0x21568C7116B0B85B",
-        ] {
-            assert_eq!(title.calls(native), [call(true), call(true), call(false)]);
+        let before = writes();
+        title.wait(500);
+        assert!(writes().into_iter().zip(before).all(|(a, b)| a > b));
+
+        title.press(VK_F7);
+        assert_all_buffs_badge(&title, "ON");
+        let before = writes();
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Stopped refreshing buffs"));
+        title.wait(500);
+        assert_eq!(writes(), before);
+        assert_all_buffs_badge(&title, "OFF");
+    }
+
+    #[test]
+    fn all_buffs_retries_partial_activation_but_stays_off_if_nothing_applies() {
+        use pengvin_kit::pengvin_mod::hooks::NativesApi;
+        use std::cell::Cell;
+
+        thread_local! {
+            static ORIGINAL: Cell<Option<NativesApi>> = const { Cell::new(None) };
+            static FAIL_MASK: Cell<u8> = const { Cell::new(0) };
         }
+
+        unsafe extern "C" fn invoke(
+            hash: u64,
+            args: *const u64,
+            count: usize,
+            out: *mut u64,
+            cap: usize,
+        ) -> bool {
+            let bit = match hash {
+                0xB47A_FE1F_79A7_F3AB => 1,
+                0x5C73_00FD_B87C_96D6 => 2,
+                0x2156_8C71_16B0_B85B => 4,
+                _ => 0,
+            };
+            if FAIL_MASK.get() & bit != 0 {
+                return false;
+            }
+            // SAFETY: forward the original host call with its buffers unchanged.
+            unsafe { (ORIGINAL.get().unwrap().invoke)(hash, args, count, out, cap) }
+        }
+
+        let title = Title::builder()
+            .host(|host| {
+                ORIGINAL.set(Some(host.natives));
+                host.natives.invoke = invoke;
+            })
+            .start::<Menyoo>();
+        open_all_buffs(&title);
+
+        FAIL_MASK.set(7);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Couldn't apply buffs"));
+        assert_all_buffs_badge(&title, "OFF");
+
+        FAIL_MASK.set(4);
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Some buffs unavailable; retrying"));
+        assert_all_buffs_badge(&title, "ON");
+        assert!(
+            BUFF_NATIVES[..2]
+                .iter()
+                .all(|native| !title.calls(native).is_empty())
+        );
+        assert!(title.calls(BUFF_NATIVES[2]).is_empty());
+
+        FAIL_MASK.set(7);
+        title.wait(500);
+        assert_all_buffs_badge(&title, "ON");
+        FAIL_MASK.set(0);
+        title.wait(500);
+        assert!(!title.calls(BUFF_NATIVES[2]).is_empty());
+    }
+
+    #[test]
+    fn all_buffs_do_not_reapply_after_death_or_save_loading() {
+        let title = Title::start::<Menyoo>();
+        open_all_buffs(&title);
+        let writes = || BUFF_NATIVES.map(|native| title.calls(native).len());
+
+        title.press(VK_RETURN);
+        assert_all_buffs_badge(&title, "ON");
+        let before = writes();
+        title.world().player.body.health = 0;
+        title.wait(500);
+        title.world().player.body.health = 200;
+        title.wait(500);
+        assert_eq!(writes(), before);
+        assert_all_buffs_badge(&title, "OFF");
+
+        title.press(VK_RETURN);
+        assert_all_buffs_badge(&title, "ON");
+        let before = writes();
+        title.world().loaded = false;
+        title.wait(500);
+        title.world().loaded = true;
+        title.wait(500);
+        assert_eq!(writes(), before);
+        assert_all_buffs_badge(&title, "OFF");
+    }
+
+    #[test]
+    fn all_buffs_suspend_without_clearing_during_fades_and_trainer_pause() {
+        let title = Title::start::<Menyoo>();
+        open_all_buffs(&title);
+        let writes = || BUFF_NATIVES.map(|native| title.calls(native).len());
+
+        title.press(VK_RETURN);
+        let before = writes();
+        title.world().faded_out = true;
+        title.wait(500);
+        assert_eq!(writes(), before);
+        title.world().faded_out = false;
+        title.wait(500);
+        assert!(writes().into_iter().zip(before).all(|(a, b)| a > b));
+
+        search_menu(&title, "pause trainer effects");
+        title.press(VK_RETURN);
+        let before = writes();
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Recurring trainer effects paused"));
+        title.wait(500);
+        assert_eq!(writes(), before);
+        title.press(VK_RETURN);
+        title.wait(500);
+        assert!(writes().into_iter().zip(before).all(|(a, b)| a > b));
     }
 
     #[test]
@@ -5677,6 +6090,39 @@ mod tests {
         let draw = title.draw();
         assert!(draw.texts().contains(&"Set License Plate..."));
         assert!(!draw.texts().contains(&"License plate (6 characters): _"));
+    }
+
+    #[test]
+    fn apex_parts_no_vehicle_warning_yields_to_hotkey_feedback_until_rescan() {
+        let title = Title::start::<Menyoo>();
+        title.press(VK_F7);
+        assert!(title.press_with(VK_F, MOD_CTRL));
+        title.type_text("apex parts");
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Search Results"));
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Vehicle"));
+        assert!(draw.texts().contains(&"Apex Parts"));
+
+        title.press(VK_RETURN);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Rescan"));
+        assert!(draw.texts().contains(&"Get in a vehicle first"));
+        title.world().waypoint = None;
+        title.press(VK_F6);
+        title.wait(500);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Set a waypoint first"));
+        assert!(!draw.texts().contains(&"Get in a vehicle first"));
+        title.press(VK_RETURN);
+        assert!(title.draw().texts().contains(&"Get in a vehicle first"));
+
+        title.press(VK_BACK);
+        let draw = title.draw();
+        assert!(draw.texts().contains(&"Vehicle"));
+        assert!(draw.texts().contains(&"Apex Parts"));
+        assert!(!draw.texts().contains(&"Rescan"));
     }
 
     #[test]

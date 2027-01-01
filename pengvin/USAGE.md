@@ -53,6 +53,8 @@ To import a Menyoo DX12 vehicle preset, copy its JSON file from `menyooStuff/Veh
 
 For an occupied vehicle, use **Repair + Clean Vehicle**, **Refuel**, **Remove Tracker**, **Toggle Door Locks**, or **Flip Vehicle Upright**. **Set License Plate...** accepts six letters or digits.
 
+**Vehicle → Apex Parts** lists individual parts for the car you're in, including roll cages, spoilers, bumpers, and performance parts where supported. Pick a slot, then select a part. The '88 Pfister Comet also lists its factory High-Street Roll Cage #9, even if the regular shop doesn't sell it. Apex Parts requires title build `1.0.2.1`.
+
 ## Weapons and loadouts
 
 **Weapons → Weapon Locker** lists carried and stored weapons for the active character. Select one to equip it. If it is stored, the trainer tries to move it into the carried inventory. **Grant Weapon** lists weapons the current title exposes to the trainer. Use **Refill Current Weapon** for just the drawn weapon, or **Refill All Ammo** for the loadout. Draw a weapon before changing its ammo variant or attachments.
@@ -61,7 +63,7 @@ To save carried weapons and ammo, use **Weapons → Weapon Loadouts → Save Cur
 
 ## Player, cash, and world tools
 
-- **Player → Health & Recovery:** **All Buffs** applies Health, Stamina, and Focus buffs for 60 seconds. Select it again to restart the timer. The dedicated Focus controls require the story unlock. Core refills and hunger controls require title build `1.0.2.1`.
+- **Player → Health & Recovery:** **All Buffs** keeps Health, Stamina, and Focus boosted with no trainer timer. Turning it off stops refreshing the boosts without clearing them. Enable it again after dying, loading a save, or switching characters. The dedicated Focus controls require the story unlock. Core refills and hunger controls require title build `1.0.2.1`.
 - **Player → Movement & Physics:** With **Fast Swim** on, hold Shift + W or Left Stick Forward + A while swimming or diving to boost toward the camera.
 - **Player → Body & Stats:** Read or reset attribute ranks, set relationship points or profile and karma, and choose a physique preset. **Reset Body** restores the body defaults. **Clear Wanted Level** clears pursuit; use **Wipe Heat** when red heat remains. A new crime can bring wanted stars back.
 - **Player → Cash & BuckMe:** Set the amount with Left/Right, then select an add or remove action for Pocket Cash or BuckMe. **Set to $0** withdraws the whole balance from the chosen account. BuckMe Checking must already be set up in the story save. Wait for the result before submitting another transaction. You may receive less than the amount you entered; the footer reports the confirmed change.

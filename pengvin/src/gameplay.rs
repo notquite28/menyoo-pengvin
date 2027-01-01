@@ -26,7 +26,6 @@ const IS_PED_GETTING_UP: u64 = 0x0D0F_F113_D58B_1E2A;
 const IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
 const IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
 const IS_PED_WALKING: u64 = 0xD464_F8E5_21B3_E7B4;
-const BUFF_DURATION: f64 = 60.0;
 
 #[derive(Clone, Copy)]
 enum WantedGoal {
@@ -164,7 +163,7 @@ pub struct Trainer {
     auto_clean: bool,
     no_slowmo: bool,
     disable_hunger: bool,
-    buffs: Option<(f64, [u64; 2])>,
+    buff_player: Option<[u64; 2]>,
     bullet_time: bool,
     infinite_cores: bool,
     individual_cores: [bool; 2],
@@ -210,7 +209,7 @@ impl Trainer {
             || self.auto_clean
             || self.no_slowmo
             || self.disable_hunger
-            || self.buffs.is_some()
+            || self.all_buffs()
             || self.bullet_time
             || self.infinite_cores
             || self.individual_cores.contains(&true)
@@ -494,22 +493,9 @@ impl Trainer {
         }
     }
 
-    fn refresh_buffs(&mut self, natives: Natives, player: Player) -> bool {
-        let Some((remaining, cells)) = self.buffs else {
-            return true;
-        };
-        if cells == player.cells() {
-            return true;
-        }
-        if native_actions::entity_exists_cells(natives, cells) == Some(true) {
-            let _ = native_actions::set_all_buff_cells(natives, cells, false);
-        }
-        if native_actions::set_all_buffs(natives, player, true) {
-            self.buffs = Some((remaining, player.cells()));
-            true
-        } else {
-            self.buffs = None;
-            false
+    pub fn retain_buffs_for(&mut self, player: Option<Player>) {
+        if self.buff_player != player.map(|player| player.cells()) {
+            self.buff_player = None;
         }
     }
 
@@ -517,7 +503,6 @@ impl Trainer {
         self.refresh_ragdoll(natives, player);
         self.refresh_unflinchable(natives, player);
         self.refresh_drunk(natives, player);
-        let _ = self.refresh_buffs(natives, player);
         if self.disable_hunger {
             let _ = stock_stats::disable_hunger_tiredness(
                 host,
@@ -541,6 +526,9 @@ impl Trainer {
                     let _ = stock_stats::replenish_core(host, player, core);
                 }
             }
+        }
+        if self.all_buffs() {
+            let _ = native_actions::apply_all_buffs(natives, player);
         }
         if self.auto_clean {
             native_actions::clean_player(natives, player);
@@ -589,9 +577,6 @@ impl Trainer {
         if let Some(old) = self.drunk_player.take().filter(|&old| exists(old)) {
             let _ = native_actions::set_drunk_cells(natives, old, false);
         }
-        if let Some((_, old)) = self.buffs.take().filter(|(_, old)| exists(*old)) {
-            let _ = native_actions::set_all_buff_cells(natives, old, false);
-        }
         if self.bullet_time {
             let _ = native_actions::set_time_scale(natives, 1.0);
             self.bullet_time = false;
@@ -608,17 +593,6 @@ impl Trainer {
             && player.wanted_level().is_some_and(|stars| stars > 0)
         {
             player.clear_wanted_level();
-        }
-        if let Some((remaining, cells)) = self.buffs {
-            let next = remaining - dt.max(0.0);
-            if next <= 0.0 {
-                self.buffs = None;
-                if native_actions::entity_exists_cells(natives, cells) == Some(true) {
-                    let _ = native_actions::set_all_buff_cells(natives, cells, false);
-                }
-            } else {
-                self.buffs = Some((next, cells));
-            }
         }
         if let Some(player) = player {
             self.effect_clock += dt.max(0.0);
@@ -663,6 +637,10 @@ impl Trainer {
 
     pub fn infinite_focus(&self) -> bool {
         self.infinite_focus
+    }
+
+    pub fn all_buffs(&self) -> bool {
+        self.buff_player.is_some()
     }
 
     pub fn disable_hunger(&self) -> bool {
@@ -888,12 +866,19 @@ impl Trainer {
                 }
             }
             AllBuffs => {
-                if !native_actions::set_all_buffs(natives, player, true) {
-                    return Err("The game refused to apply the buffs");
+                if self.buff_player.take().is_some() {
+                    "Stopped refreshing buffs"
+                } else {
+                    let status = match native_actions::apply_all_buffs(natives, player) {
+                        native_actions::BuffApplication::Complete => "All buffs on",
+                        native_actions::BuffApplication::Partial => {
+                            "Some buffs unavailable; retrying"
+                        }
+                        native_actions::BuffApplication::Failed => return Err("Couldn't apply buffs"),
+                    };
+                    self.buff_player = Some(player.cells());
+                    status
                 }
-                self.buffs = Some((BUFF_DURATION, player.cells()));
-                self.notice = Some(format!("All buffs active for {:.0}s", BUFF_DURATION));
-                "All buffs active"
             }
             DisableHunger => {
                 if self.disable_hunger {

@@ -206,23 +206,7 @@ impl Engine {
         if !valid_ptr(p) {
             return None;
         }
-        let mut bytes = [0u8; 128];
-        let mut n = 0;
-        while n < bytes.len() {
-            // Do not read across a page just to get a short terminated string.
-            let address = p + n;
-            let size = (bytes.len() - n).min(4096 - (address & 4095));
-            if !self.mem.read(address, &mut bytes[n..n + size]) {
-                return None;
-            }
-            if let Some(zero) = bytes[n..n + size].iter().position(|&b| b == 0) {
-                let text = std::str::from_utf8(&bytes[..n + zero]).ok()?.trim();
-                return (!text.is_empty() && !text.chars().any(char::is_control))
-                    .then(|| text.to_owned());
-            }
-            n += size;
-        }
-        None
+        crate::title_memory::read_text(self.mem, p, &mut [0; 128]).map(str::to_owned)
     }
 
     fn info_source(self, rva: usize, max: usize) -> Op<InfoTable> {
